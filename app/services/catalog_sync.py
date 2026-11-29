@@ -22,13 +22,7 @@ ALLOWED_POSITIONS = {
 }
 
 
-STOCK_COUNT = 100
-_ABBREV = {
-        "EA","FC","PS","PS1","PS2","PS3","PS4","PS5","GTA","DLC","PC","XBOX",
-        "VR","RPG","GOTY","HD","4K","8K","PLUS","PRO","ULTRA","ONLINE","I","II",
-        "III","IV","V","VI","VII","VIII","IX","X","XI","XII","XIII",
-    }
-_SMALL = {"of","the","and","a","an","for","to","in","on","or","at","by","de","la","du"}
+
 
 class CatalogSyncService:
     """
@@ -40,7 +34,13 @@ class CatalogSyncService:
         self.yandex_client = get_yandex_client()
         self._warehouse_id = None
 
-
+    STOCK_COUNT = 100
+    _ABBREV = {
+            "EA","FC","PS","PS1","PS2","PS3","PS4","PS5","GTA","DLC","PC","XBOX",
+            "VR","RPG","GOTY","HD","4K","8K","PLUS","PRO","ULTRA","ONLINE","I","II",
+            "III","IV","V","VI","VII","VIII","IX","X","XI","XII","XIII",
+        }
+    _SMALL = {"of","the","and","a","an","for","to","in","on","or","at","by","de","la","du"}
 
     def _normalize_title(self, raw: str) -> str:
         if not raw:
