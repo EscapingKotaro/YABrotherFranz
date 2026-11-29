@@ -463,47 +463,6 @@ class RealYandexClient:
         logger.info(f"[YANDEX] 🔥 STOCKS RESPONSE: {response.status_code} {response.text}")
         response.raise_for_status()
         return response.json() if response.text else {"status": "OK"}
-    
-    @retry_with_backoff(max_retries=3, base_delay=2)
-    async def update_stocks(
-        self,
-        campaign_id: str,
-        stocks: list[dict],
-    ) -> dict:
-        """
-        Обновление остатков товаров.
-        
-        Args:
-            campaign_id: ID кампании
-            stocks: Список остатков:
-                [
-                    {
-                        "sku": "cndk-xxx-ps5-p2",
-                        "warehouseId": 12345,
-                        "items": [{"count": 100, "updatedAt": "..."}]
-                    }
-                ]
-        
-        Returns:
-            {"result": {"warehouses": [...]}}
-        """
-        account = self._get_account(campaign_id)
-        
-        url = f"/campaigns/{campaign_id}/offers/stocks"
-        payload = {"skus": stocks}
-        
-        logger.info(f"[YANDEX] PUT {url} | stocks_count={len(stocks)}")
-        
-        response = await self.client.put(
-            url,
-            json=payload,
-            headers=self._get_headers(account),
-        )
-        response.raise_for_status()
-        
-        result = response.json()
-        logger.info(f"[YANDEX] ✅ Stocks updated")
-        return result
 
     @retry_with_backoff(max_retries=3, base_delay=2)
     async def get_offer_mappings(
