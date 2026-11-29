@@ -11,8 +11,6 @@ logging.basicConfig(
 )
 
 from app.config import settings
-
-# Импортируем все задачи
 from app.workers.catalog_tasks import sync_catalog_task, process_removal_requests_task
 from app.workers.chat_tasks import poll_crm_tasks
 from app.workers.order_tasks import process_order_task
@@ -25,22 +23,26 @@ redis_settings = RedisSettings(
     password=parsed.password,
 )
 
-# 🔥 РАЗДЕЛЕНИЕ ЗАДАЧ ПО РОЛЯМ
 worker_role = os.getenv("WORKER_ROLE", "all").lower()
 
+# 🔥 РАЗДЕЛЕНИЕ ОЧЕРЕДЕЙ
 if worker_role == "catalog":
     WORKER_FUNCTIONS = [sync_catalog_task, process_removal_requests_task]
+    QUEUE_NAME = "arq:queue:catalog"
 elif worker_role == "chat":
     WORKER_FUNCTIONS = [poll_crm_tasks]
+    QUEUE_NAME = "arq:queue:chat"
 elif worker_role == "fulfillment":
     WORKER_FUNCTIONS = [process_order_task]
+    QUEUE_NAME = "arq:queue:fulfillment"
 else:
-    # Fallback для старых настроек
     WORKER_FUNCTIONS = [sync_catalog_task, process_removal_requests_task, poll_crm_tasks, process_order_task]
+    QUEUE_NAME = "arq:queue" # Дефолтная для всех, если роль не задана
 
 class WorkerSettings:
     functions = WORKER_FUNCTIONS
     redis_settings = redis_settings
+    queue_name = QUEUE_NAME  # 🔥 ВОТ ЭТО ГЛАВНОЕ ИСПРАВЛЕНИЕ
     job_timeout = 300
     retry_jobs = True
     max_tries = 3
