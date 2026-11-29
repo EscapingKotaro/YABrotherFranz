@@ -88,51 +88,38 @@ class CatalogSyncService:
             logger.error(f"[CatalogSync] SyncState not found for channel {channel_id}")
             return {"success": False, "error": "SyncState not found"}
         
-        # 🔥 В СНАЙПЕРСКОМ РЕЖИМЕ мы игнорируем сохраненный курсор!
-        # Мы хотим найти наши целевые ID прямо сейчас, даже если они не менялись с момента последнего курсора.
-        cursor = None 
-
+        # 🔥 В СНАЙПЕРСКОМ РЕЖИМЕ игнорируем сохраненный курсор
+        cursor = None
+        
         target_slots = []
         total_scanned = 0
         
-        # 🔥 ЦИКЛ ПАГИНАЦИИ: Ищем наши целевые слоты по всем страницам
-        while True:
-            slots_response = await self.cndk_client.get_slots(
-                channel_id=channel_id,
-                cursor=cursor,
-                wait=0,
-                presentation=True,
-                sellable_position_ids=list(ALLOWED_POSITIONS),
-                publishing_or_covered=True  # 🔥 ДОБАВЛЯЕМ ЭТОТ ФЛАГ
-            )
-            
-            slots = slots_response.get("slots", [])
-            total_scanned += len(slots)
-            next_cursor = slots_response.get("next_cursor")
-            
-            # Фильтруем целевые слоты из текущей страницы
-            for s in slots:
-                if str(s.get("sellable_position_id")) in ALLOWED_POSITIONS:
-                    target_slots.append(s)
-            
-            # Если нашли все 12 целей, можно остановить поиск досрочно (оптимизация)
-            if len(target_slots) == len(ALLOWED_POSITIONS):
-                logger.info(f"[CatalogSync] 🎯 Found all {len(target_slots)} target slots early!")
-                break
+        # 🔥 ОПТИМИЗАЦИЯ: Просим CNDK вернуть ТОЛЬКО нужные нам ID
+        slots_response = await self.cndk_client.get_slots(
+            channel_id=channel_id,
+            cursor=cursor,
+            wait=0,
+            presentation=True,
+            sellable_position_ids=list(ALLOWED_POSITIONS),
+            publishing_or_covered=True
+        )
+        
+        slots = slots_response.get("slots", [])
+        total_scanned += len(slots)
+        next_cursor = slots_response.get("next_cursor")
+        
+        for s in slots:
+            if str(s.get("sellable_position_id")) in ALLOWED_POSITIONS:
+                target_slots.append(s)
                 
-            if not next_cursor or next_cursor==cursor:
-                break
-            cursor = next_cursor
+        logger.info(f"[CatalogSync] 📥 Fetched {total_scanned} targeted slots directly from CNDK")
         
-        logger.info(f"[CatalogSync] 📥 Scanned {total_scanned} total slots, found {len(target_slots)} TARGET slots")
-        
-        # Обновляем курсор в БД на последний полученный
         sync_state.next_cursor = next_cursor
         sync_state.last_sync_at = datetime.now(timezone.utc)
         await session.commit()
         
         if not target_slots:
-            logger.warning(f"[CatalogSync] ⚠️ No target slots found in the entire catalog!")
+            logger.warning(f"[CatalogSync] ⚠️ No target slots found")
             return {"success": True, "processed": 0}
         
         stats = {"created": 0, "updated": 0, "withdrawn": 0, "errors": 0}
@@ -145,16 +132,15 @@ class CatalogSyncService:
                     reports.append(report)
                     if report["status"] == "published":
                         stats["created" if not report.get("_updated") else "updated"] += 1
-                    elif report["status"] == "removed":
-                        stats["withdrawn"] += 1
             except Exception as e:
                 logger.error(f"[CatalogSync] ❌ Error processing slot {slot.get('id')}: {e}", exc_info=True)
                 stats["errors"] += 1
+                # 🔥 КРИТИЧЕСКИ ВАЖНО: Откатываем транзакцию, чтобы следующая итерация не упала
+                await session.rollback()
         
         if reports:
             for i in range(0, len(reports), 500):
-                batch = reports[i:i+500]
-                await self.cndk_client.send_listing_reports(channel_id, batch)
+                await self.cndk_client.send_listing_reports(channel_id, reports[i:i+500])
         
         logger.info(f"[CatalogSync] ✅ Sync completed: {stats}")
         return {"success": True, **stats}
@@ -195,15 +181,18 @@ class CatalogSyncService:
         target = slot.get("target", {})
         axis = slot.get("axis_values", {})
         
-        # Генерация SKU по ТЗ: cndk-{game_id}-{variant_id}-{console}-{tier}
+        # Генерация SKU: cndk-{sellable_position_id}-{console}-{tier}
+        # 🔥 ИСПРАВЛЕНО: Используем sellable_position_id вместо product_id+variant_id, чтобы SKU был уникальным
         platform = axis.get("platform", "other")
         tier = axis.get("tier", "standard")
         console_map = {"psn": "ps5", "nintendo": "switch", "xbox": "xbox", "steam": "pc"}
         console = console_map.get(platform, platform)
         tier_suffix = "p2" if tier == "premium" else "p2"
         
-        external_id = f"cndk-{product_id}-{variant_id}-{console}-{tier_suffix}"
-
+        # 🔥 УНИКАЛЬНЫЙ SKU на основе sellable_position_id
+        external_id = f"cndk-{sellable_position_id}-{console}-{tier_suffix}"
+        
+        # 🔥 НОВОЕ: Маппинг платформы в читаемое название бренда
         vendor_map = {
             "psn": "PlayStation",
             "nintendo": "Nintendo",
@@ -213,28 +202,30 @@ class CatalogSyncService:
         vendor = vendor_map.get(platform, "Digital Distribution")
         
         # 🔥 FALLBACK для пустых полей CNDK
-        title = slot.get("product_variant_name") or slot.get("product_name")
-
+        title = slot.get("product_variant_name") or slot.get("product_name") or "Цифровая игра"
         
-        raw_text = presentation.get("text", "")
-        description = raw_text if raw_text else "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
+        raw_text = presentation.get("text", "").strip()
+        if raw_text:
+            description = raw_text
+        else:
+            description = "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
         
         pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
         
         logger.info(f"[CatalogSync] 🚀 Creating Yandex offer: {external_id}")
-        logger.info(f"[CatalogSync] 📝 Title: '{title[:50]}...' | Images: {len(pictures)} | Price: {target.get('amount')} {target.get('currency')}")
+        logger.info(f"[CatalogSync] 📝 Title: '{title[:50]}...' | Vendor: {vendor} | Images: {len(pictures)} | Price: {target.get('amount')} {target.get('currency')}")
         
-        # 🔥 ПРАВИЛЬНЫЙ PAYLOAD ДЛЯ ЯНДЕКСА (с marketCategoryId: 70299218)
+        # 🔥 ПРАВИЛЬНЫЙ PAYLOAD ДЛЯ ЯНДЕКСА
         yandex_offer_mapping = {
             "offer": {
                 "offerId": external_id,
                 "name": title[:256],
-                "marketCategoryId": 70299218,  # 🔥 ПРОВЕРЕННАЯ КАТЕГОРИЯ "Видеоигры"
+                "marketCategoryId": 70299218,
                 "category": "Видеоигры",
-                "vendor": vendor,
+                "vendor": vendor,  # 🔥 ТЕПЕРЬ "PlayStation", "Nintendo" или "Xbox"
                 "description": description[:4000],
                 "pictures": pictures[:10],
-                "downloadable": True,          # 🔥 КРИТИЧЕСКИ ВАЖНО
+                "downloadable": True,
                 "type": "DEFAULT",
                 "adult": False,
                 "markingDeclared": False
@@ -244,10 +235,6 @@ class CatalogSyncService:
             }
         }
         
-        # 🔥 ПАРАНОИДАЛЬНОЕ ЛОГИРОВАНИЕ ПЕРЕД ОТПРАВКОЙ
-        logger.info(f"[YANDEX] 🔥 REQUEST PAYLOAD for {external_id}:\n{json.dumps(yandex_offer_mapping, indent=2, ensure_ascii=False)}")
-        
-        # Вызов клиента Яндекса
         try:
             # 1. Создаем/обновляем карточку
             await self.yandex_client.update_offer_mappings(
@@ -255,11 +242,11 @@ class CatalogSyncService:
                 offer_mappings=[yandex_offer_mapping]
             )
             logger.info(f"[YANDEX] ✅ Successfully created/updated offer {external_id}")
-
+            
             # 2. 🔥 ОТДЕЛЬНО ПРОСТАВЛЯЕМ ЦЕНУ (на уровне бизнеса)
             price_value = float(target.get("amount", 0))
             currency = target.get("currency", "RUB")
-            yandex_currency = "RUR" if currency == "RUB" else currency 
+            yandex_currency = "RUR" if currency == "RUB" else currency
             
             price_payload = [{
                 "offerId": external_id,
@@ -269,11 +256,10 @@ class CatalogSyncService:
                 }
             }]
             
-            # 🔥 ИСПРАВЛЕНИЕ: Берем business_id, так как Яндекс требует дефолтные цены
             yandex_business_id = settings.yandex_accounts[0].business_id
             
             await self.yandex_client.update_prices(
-                business_id=yandex_business_id,  # <-- ТЕПЕРЬ СНОВА business_id ("216509163")
+                business_id=yandex_business_id,
                 prices=price_payload
             )
             logger.info(f"[YANDEX] ✅ Price {price_value} {yandex_currency} set for {external_id}")
@@ -282,8 +268,10 @@ class CatalogSyncService:
             logger.error(f"[YANDEX] ❌ Failed to process offer {external_id}: {e}")
             raise e
         
-        # Сохранение в локальную БД
-        catalog_item = CatalogItem(
+        # 🔥 UPSERT ДЛЯ CatalogItem (вставка или обновление)
+        from sqlalchemy.dialects.postgresql import insert
+        
+        stmt_item = insert(CatalogItem).values(
             channel_id=channel_id,
             channel_slot_id=slot_id,
             sellable_position_id=sellable_position_id,
@@ -295,10 +283,21 @@ class CatalogSyncService:
             presentation_text=description,
             presentation_gallery=pictures,
             publish=True
+        ).on_conflict_do_update(
+            index_elements=['channel_id', 'channel_slot_id'],
+            set_=dict(
+                target_amount=target.get("amount"),
+                target_currency=target.get("currency"),
+                presentation_title=title,
+                presentation_text=description,
+                presentation_gallery=pictures,
+                publish=True
+            )
         )
-        session.add(catalog_item)
+        await session.execute(stmt_item)
         
-        listing = Listing(
+        # 🔥 UPSERT ДЛЯ Listing
+        stmt_listing = insert(Listing).values(
             channel_id=channel_id,
             external_id=external_id,
             covered_channel_slot_ids=[slot_id],
@@ -309,8 +308,21 @@ class CatalogSyncService:
             presentation_title=title,
             presentation_text=description,
             presentation_images=pictures,
+        ).on_conflict_do_update(
+            index_elements=['external_id'],
+            set_=dict(
+                covered_channel_slot_ids=[slot_id],
+                price_sellable_position_id=sellable_position_id,
+                status="published",
+                reported_price_amount=target.get("amount"),
+                reported_price_currency=target.get("currency"),
+                presentation_title=title,
+                presentation_text=description,
+                presentation_images=pictures,
+                consecutive_error_count=0
+            )
         )
-        session.add(listing)
+        await session.execute(stmt_listing)
         await session.commit()
         
         return {
