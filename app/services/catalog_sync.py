@@ -21,6 +21,8 @@ ALLOWED_POSITIONS = {
 }
 
 
+
+
 class CatalogSyncService:
     """
     Сервис синхронизации каталога CNDK → Яндекс Маркет.
@@ -94,32 +96,43 @@ class CatalogSyncService:
         target_slots = []
         total_scanned = 0
         
-        # 🔥 ОПТИМИЗАЦИЯ: Просим CNDK вернуть ТОЛЬКО нужные нам ID
+        # 🔥 ПРОБУЕМ БЕЗ publishing_or_covered, чтобы увидеть все слоты
         slots_response = await self.cndk_client.get_slots(
             channel_id=channel_id,
             cursor=cursor,
             wait=0,
             presentation=True,
             sellable_position_ids=list(ALLOWED_POSITIONS),
-            publishing_or_covered=True
+            # publishing_or_covered убрали для отладки
         )
         
         slots = slots_response.get("slots", [])
         total_scanned += len(slots)
         next_cursor = slots_response.get("next_cursor")
         
+        # 🔥 ОТЛАДКА: Логируем первые 5 sellable_position_id из ответа
+        if slots:
+            first_ids = [str(s.get("sellable_position_id")) for s in slots[:5]]
+            logger.info(f"[CatalogSync] 🔍 First 5 slot IDs from CNDK: {first_ids}")
+            logger.info(f"[CatalogSync] 🔍 Total slots returned: {len(slots)}")
+        
         for s in slots:
-            if str(s.get("sellable_position_id")) in ALLOWED_POSITIONS:
+            pos_id = str(s.get("sellable_position_id"))
+            if pos_id in ALLOWED_POSITIONS:
                 target_slots.append(s)
+            else:
+                # Логируем только первые 3 несовпадения, чтобы не спамить
+                if len([x for x in slots if str(x.get("sellable_position_id")) not in ALLOWED_POSITIONS]) <= 3:
+                    logger.debug(f"[CatalogSync] 🔍 Slot {pos_id} not in ALLOWED_POSITIONS")
                 
-        logger.info(f"[CatalogSync] 📥 Fetched {total_scanned} targeted slots directly from CNDK")
+        logger.info(f"[CatalogSync] 📥 Fetched {total_scanned} slots, found {len(target_slots)} matching our targets")
         
         sync_state.next_cursor = next_cursor
         sync_state.last_sync_at = datetime.now(timezone.utc)
         await session.commit()
         
         if not target_slots:
-            logger.warning(f"[CatalogSync] ⚠️ No target slots found")
+            logger.warning(f"[CatalogSync] ⚠️ No target slots found. Check if sellable_position_ids filter works.")
             return {"success": True, "processed": 0}
         
         stats = {"created": 0, "updated": 0, "withdrawn": 0, "errors": 0}
@@ -135,7 +148,6 @@ class CatalogSyncService:
             except Exception as e:
                 logger.error(f"[CatalogSync] ❌ Error processing slot {slot.get('id')}: {e}", exc_info=True)
                 stats["errors"] += 1
-                # 🔥 КРИТИЧЕСКИ ВАЖНО: Откатываем транзакцию, чтобы следующая итерация не упала
                 await session.rollback()
         
         if reports:
