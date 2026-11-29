@@ -433,6 +433,36 @@ class RealYandexClient:
             
         logger.info(f"[YANDEX] ✅ Prices updated successfully")
         return result
+
+    @retry_with_backoff(max_retries=3, base_delay=2)
+    async def get_warehouses(self, business_id: str) -> dict:
+        """Список складов (нужен partnerWarehouseId для остатков)."""
+        account = next((acc for acc in settings.yandex_accounts if str(acc.business_id) == str(business_id)), None)
+        if not account:
+            raise ValueError(f"Unknown business_id: {business_id}")
+        url = f"/v3/businesses/{business_id}/warehouses"
+        response = await self.client.post(url, headers=self._get_headers(account))
+        response.raise_for_status()
+        result = response.json()
+        logger.info(f"[YANDEX] 📦 Warehouses: {result.get('result', {}).get('warehouses', [])}")
+        return result
+
+    @retry_with_backoff(max_retries=3, base_delay=2)
+    async def update_stocks(self, business_id: str, stock_items: list[dict]) -> dict:
+        """
+        Остатки на витрине.
+        stock_items: [{"sku": "cndk-...", "partnerWarehouseId": 1, "count": 100, "updatedAt": "..."}]
+        """
+        account = next((acc for acc in settings.yandex_accounts if str(acc.business_id) == str(business_id)), None)
+        if not account:
+            raise ValueError(f"Unknown business_id: {business_id}")
+        url = f"/v3/businesses/{business_id}/offers/stocks/update"
+        payload = {"skuItems": stock_items}
+        logger.info(f"[YANDEX] POST {url} | stocks_count={len(stock_items)}")
+        response = await self.client.post(url, json=payload, headers=self._get_headers(account))
+        logger.info(f"[YANDEX] 🔥 STOCKS RESPONSE: {response.status_code} {response.text}")
+        response.raise_for_status()
+        return response.json() if response.text else {"status": "OK"}
     
     @retry_with_backoff(max_retries=3, base_delay=2)
     async def update_stocks(
