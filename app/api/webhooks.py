@@ -12,6 +12,7 @@ from app.schemas.yandex_notification import (
     OrderCreatedNotificationDTO,
     OrderStatusUpdatedNotificationDTO,
 )
+from app.services.chat_bridge import ChatBridgeService
 from app.models.order import Order
 from app.models.webhook import WebhookLog
 from app.services.clients.factory import get_yandex_client
