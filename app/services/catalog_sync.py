@@ -203,6 +203,14 @@ class CatalogSyncService:
         tier_suffix = "p2" if tier == "premium" else "p2"
         
         external_id = f"cndk-{product_id}-{variant_id}-{console}-{tier_suffix}"
+
+        vendor_map = {
+            "psn": "PlayStation",
+            "nintendo": "Nintendo",
+            "xbox": "Xbox",
+            "steam": "Steam",
+        }
+        vendor = vendor_map.get(platform, "Digital Distribution")
         
         # 🔥 FALLBACK для пустых полей CNDK
         title = slot.get("product_variant_name") or slot.get("product_name")
@@ -223,7 +231,7 @@ class CatalogSyncService:
                 "name": title[:256],
                 "marketCategoryId": 70299218,  # 🔥 ПРОВЕРЕННАЯ КАТЕГОРИЯ "Видеоигры"
                 "category": "Видеоигры",
-                "vendor": "Digital Distribution",
+                "vendor": vendor,
                 "description": description[:4000],
                 "pictures": pictures[:10],
                 "downloadable": True,          # 🔥 КРИТИЧЕСКИ ВАЖНО
