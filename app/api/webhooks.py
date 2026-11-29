@@ -188,7 +188,8 @@ async def handle_order_created(
         logger.info(f"[Webhook] ✅ Created order: {order_id}, Amount: {total_amount} {currency}")
 
     redis_pool = request.app.state.redis_pool
-    job: Job = await redis_pool.enqueue_job('process_order_task', order_id, campaign_id)
+    job: Job = await redis_pool.enqueue_job('process_order_task', order_id, campaign_id,
+        _queue_name="arq:queue:fulfillment" )
     logger.info(f"[Webhook] 🚀 Enqueued fulfillment {order_id}, job={job.job_id}")
 
     return yandex_ok()   # 🔥 валидное тело вместо {"status":"accepted"}
@@ -227,7 +228,8 @@ async def handle_order_status_updated(
         order.status = "PROCESSING"
         await session.commit()
         redis_pool = request.app.state.redis_pool
-        await redis_pool.enqueue_job('process_order_task', order_id, campaign_id)
+        await redis_pool.enqueue_job('process_order_task', order_id, campaign_id,
+        _queue_name="arq:queue:fulfillment" )
         logger.info(f"[Webhook] 🚀 Enqueued from status update: {order_id}")
         return yandex_ok()   # 🔥 валидное тело
 
