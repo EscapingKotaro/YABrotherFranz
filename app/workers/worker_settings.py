@@ -32,6 +32,7 @@ if worker_role == "catalog":
 elif worker_role == "chat":
     WORKER_FUNCTIONS = [poll_crm_tasks]
     QUEUE_NAME = "arq:queue:chat"
+    CRON_JOBS = [cron(poll_crm_tasks, second=set(range(0, 60, 5)), run_at_startup=True)]
 elif worker_role == "fulfillment":
     WORKER_FUNCTIONS = [process_order_task]
     QUEUE_NAME = "arq:queue:fulfillment"
@@ -42,6 +43,7 @@ else:
 class WorkerSettings:
     functions = WORKER_FUNCTIONS
     redis_settings = redis_settings
+    cron_jobs = CRON_JOBS
     queue_name = QUEUE_NAME  # 🔥 ВОТ ЭТО ГЛАВНОЕ ИСПРАВЛЕНИЕ
     job_timeout = 300
     retry_jobs = True

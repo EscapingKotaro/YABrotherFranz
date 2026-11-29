@@ -30,65 +30,17 @@ class RealCrmClient:
             }
         )
     
-    @retry_with_backoff(max_retries=3, base_delay=1)
-    async def create_chat(self, request: CreateChatRequest) -> CreateChatResponse:
-        """Создание/восстановление чата в CRM"""
-        logger.info(f"[CRM] Creating chat: marketplace={request.marketplace}, external_chat_id={request.external_chat_id}")
-        
-        response = await self.client.post(
-            "/api/chats/create/",
-            json=request.model_dump(exclude_none=True)
-        )
-        response.raise_for_status()
-        
-        result = CreateChatResponse(**response.json())
-        logger.info(f"[CRM] ✅ Chat created/restored: chat_id={result.chat_id}, action={result.action}")
-        return result
-    
-    @retry_with_backoff(max_retries=3, base_delay=1)
-    async def add_message(self, request: AddMessageRequest) -> AddMessageResponse:
-        """Добавление сообщения в чат"""
-        logger.info(f"[CRM] Adding message: chat={request.external_chat_id}, sender={request.sender}")
-        
-        response = await self.client.post(
-            "/api/chats/add-message/",
-            json=request.model_dump(exclude_none=True)
-        )
-        response.raise_for_status()
-        
-        result = AddMessageResponse(**response.json())
-        logger.info(f"[CRM] ✅ Message added: message_id={result.message_id}")
-        return result
-    
-    @retry_with_backoff(max_retries=3, base_delay=1)
-    async def get_pending_tasks(self, marketplace: str, limit: int = 50) -> PendingTasksResponse:
-        """Получение задач на отправку сообщений"""
-        logger.debug(f"[CRM] Fetching pending tasks for marketplace={marketplace}, limit={limit}")
-        
-        response = await self.client.get(
-            "/api/tasks/pending/",
-            params={"marketplace": marketplace, "limit": limit}
-        )
-        response.raise_for_status()
-        
-        result = PendingTasksResponse(**response.json())
-        logger.info(f"[CRM] 📥 Found {result.count} pending tasks")
-        return result
-    
-    @retry_with_backoff(max_retries=3, base_delay=1)
-    async def update_task_status(self, request: UpdateTaskStatusRequest) -> dict:
-        """Обновление статуса задачи"""
-        logger.info(f"[CRM] Updating task {request.task_id} status to {request.status}")
-        
-        response = await self.client.post(
-            "/api/tasks/update-status/",
-            json=request.model_dump(exclude_none=True)
-        )
-        response.raise_for_status()
-        
-        result = response.json()
-        logger.info(f"[CRM] ✅ Task {request.task_id} updated")
-        return result
+    # RealCrmClient
+    async def create_chat(self, payload: dict) -> dict:
+        r = await self.client.post("/api/chats/create/", json=payload); r.raise_for_status(); return r.json()
+    async def add_message(self, payload: dict) -> dict:
+        r = await self.client.post("/api/chats/add-message/", json=payload); r.raise_for_status(); return r.json()
+    async def add_messages_batch(self, messages: list) -> dict:
+        r = await self.client.post("/api/chats/add-messages-batch/", json={"messages": messages}); r.raise_for_status(); return r.json()
+    async def get_pending_tasks(self, marketplace: str, limit: int = 50) -> dict:
+        r = await self.client.get("/api/tasks/pending/", params={"marketplace": marketplace, "limit": limit}); r.raise_for_status(); return r.json()
+    async def update_task_status(self, payload: dict) -> dict:
+        r = await self.client.post("/api/tasks/update-status/", json=payload); r.raise_for_status(); return r.json()
     
     async def close(self):
         """Закрытие HTTP-клиента"""

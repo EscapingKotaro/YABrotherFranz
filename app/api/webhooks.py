@@ -105,6 +105,24 @@ async def receive_yandex_notification(
             await session.commit()
             raise HTTPException(status_code=500, detail=str(e))
 
+    if notification_type == "CHAT_CREATED":
+        try:
+            await ChatBridgeService().handle_chat_created(
+                str(raw_data.get("businessId")), int(raw_data.get("chatId")))
+            return yandex_ok()
+        except Exception as e:
+            logger.error(f"[Webhook] CHAT_CREATED error: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    if notification_type == "CHAT_MESSAGE_SENT":
+        try:
+            await ChatBridgeService().handle_message_sent(
+                str(raw_data.get("businessId")), int(raw_data.get("chatId")), raw_data.get("messageId"))
+            return yandex_ok()
+        except Exception as e:
+            logger.error(f"[Webhook] CHAT_MESSAGE_SENT error: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
     # Любой другой тип (отзывы, чаты и т.д.) — молча принимаем, чтобы не копить ошибки
     logger.info(f"[Webhook] Ignoring notification type: {notification_type}")
     return yandex_ok()
@@ -240,3 +258,58 @@ async def handle_order_status_updated(
         return yandex_ok()   # 🔥 валидное тело
 
     return yandex_ok()   # 🔥 валидное тело на любой другой статус
+
+
+
+@router.post("/chat/message")
+async def handle_yandex_chat_message(
+    request: Request,
+    session: AsyncSession = Depends(get_session)
+):
+    """
+    Webhook handler для входящих сообщений в чат от Яндекса.
+    Вызывается когда покупатель пишет в чат.
+    """
+    payload_bytes = await request.body()
+    
+    try:
+        import json
+        raw_data = json.loads(payload_bytes)
+        notification_type = raw_data.get("notificationType", "UNKNOWN")
+        
+        logger.info(f"[Webhook] Received chat notification: {notification_type}")
+        
+        # Обрабатываем только сообщения в чате
+        if notification_type not in ["CHAT_MESSAGE", "NEW_CHAT_MESSAGE", "MESSAGE"]:
+            logger.info(f"[Webhook] Ignoring notification type: {notification_type}")
+            return yandex_ok()
+        
+        # Извлекаем данные
+        chat_id = raw_data.get("chatId")
+        business_id = raw_data.get("businessId")
+        campaign_id = raw_data.get("campaignId")
+        order_id = raw_data.get("orderId")
+        
+        if not chat_id:
+            logger.error(f"[Webhook] ❌ No chat_id in payload")
+            return JSONResponse(status_code=400, content={"detail": "No chat_id"})
+        
+        # Обрабатываем через ChatBridgeService
+        chat_bridge = ChatBridgeService()
+        result = await chat_bridge.handle_incoming_message(
+            business_id=str(business_id) if business_id else settings.yandex_accounts[0].business_id,
+            chat_id=int(chat_id),
+            campaign_id=str(campaign_id) if campaign_id else settings.yandex_accounts[0].campaign_id,
+            order_id=order_id,
+        )
+        
+        if result.get("success"):
+            logger.info(f"[Webhook] ✅ Chat message processed: {result}")
+        else:
+            logger.error(f"[Webhook] ❌ Chat message failed: {result}")
+        
+        return yandex_ok()
+        
+    except Exception as e:
+        logger.error(f"[Webhook] Error processing chat message: {e}")
+        return JSONResponse(status_code=500, content={"detail": str(e)})

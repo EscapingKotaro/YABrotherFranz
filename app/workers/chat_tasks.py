@@ -25,6 +25,7 @@ async def poll_crm_tasks(ctx: dict):
                 result = await chat_bridge.process_outgoing_messages(
                     session=session,
                     crm_marketplace_name=account.crm_marketplace_name,
+    business_id=account.business_id,
                 )
                 
                 if result.get("processed", 0) > 0:

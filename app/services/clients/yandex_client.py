@@ -523,8 +523,56 @@ class RealYandexClient:
         await self.client.aclose()
 
 
+    @retry_with_backoff(max_retries=3, base_delay=2)
+    async def get_chat_history(
+        self,
+        business_id: str,
+        chat_id: int,
+        limit: int = 50,
+        page_token: Optional[str] = None,
+        message_id_from: Optional[int] = None,
+    ) -> dict:
+        """Получение истории сообщений в чате."""
+        account = next((acc for acc in settings.yandex_accounts if str(acc.business_id) == str(business_id)), None)
+        if not account:
+            raise ValueError(f"Unknown business_id: {business_id}")
+        
+        url = f"/v2/businesses/{business_id}/chats/history"
+        params = {"chatId": chat_id, "limit": min(limit, 100)}
+        if page_token:
+            params["pageToken"] = page_token
+        
+        body = {}
+        if message_id_from:
+            body["messageIdFrom"] = message_id_from
+        
+        logger.info(f"[YANDEX] POST {url} | chat_id={chat_id}, params={params}")
+        
+        response = await self.client.post(url, params=params, json=body if body else None, headers=self._get_headers(account))
+        response.raise_for_status()
+        
+        result = response.json()
+        messages = result.get("result", {}).get("messages", [])
+        logger.info(f"[YANDEX] 📥 Got {len(messages)} messages from chat {chat_id}")
+        return result
+    
+    @retry_with_backoff(max_retries=3, base_delay=2)
+    async def get_chat_by_id(self, business_id: str, chat_id: int) -> dict:
+        account = next((a for a in settings.yandex_accounts if str(a.business_id) == str(business_id)), None)
+        if not account: raise ValueError(f"Unknown business_id: {business_id}")
+        url = f"/v2/businesses/{business_id}/chat"
+        r = await self.client.get(url, params={"chatId": chat_id}, headers=self._get_headers(account))
+        r.raise_for_status()
+        return r.json()
 
-
+    @retry_with_backoff(max_retries=3, base_delay=2)
+    async def get_message(self, business_id: str, chat_id: int, message_id: int) -> dict:
+        account = next((a for a in settings.yandex_accounts if str(a.business_id) == str(business_id)), None)
+        if not account: raise ValueError(f"Unknown business_id: {business_id}")
+        url = f"/v2/businesses/{business_id}/chats/message"
+        r = await self.client.get(url, params={"chatId": chat_id, "messageId": message_id}, headers=self._get_headers(account))
+        r.raise_for_status()
+        return r.json()
 
 
 
