@@ -30,7 +30,7 @@ if worker_role == "catalog":
     WORKER_FUNCTIONS = [sync_catalog_task, process_removal_requests_task]
     QUEUE_NAME = "arq:queue:catalog"
 elif worker_role == "chat":
-    WORKER_FUNCTIONS = [poll_crm_tasks]
+    WORKER_FUNCTIONS = [poll_crm_tasks, process_chat_event]
     QUEUE_NAME = "arq:queue:chat"
     CRON_JOBS = [cron(poll_crm_tasks, second=set(range(0, 60, 5)), run_at_startup=True)]
 elif worker_role == "fulfillment":

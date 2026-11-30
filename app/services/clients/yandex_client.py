@@ -545,12 +545,16 @@ class RealYandexClient:
 
 
     @retry_with_backoff(max_retries=3, base_delay=2)
-    async def get_chat_history(self, business_id: str, chat_id: int, limit: int = 20) -> dict:
+    async def get_chat_history(self, business_id: str, chat_id: int, limit: int = 20, message_id_from=None) -> dict:
         account = next((a for a in settings.yandex_accounts if str(a.business_id) == str(business_id)), None)
         if not account: raise ValueError(f"Unknown business_id: {business_id}")
         url = f"/v2/businesses/{business_id}/chats/history"
+        body = {}
+        if message_id_from:
+            body["messageIdFrom"] = int(message_id_from)
+        # 🔥 ТЕЛО ОБЯЗАТЕЛЬНО, даже пустое {}
         r = await self.client.post(url, params={"chatId": chat_id, "limit": min(limit, 100)},
-                                   headers=self._get_headers(account))
+                                   json=body, headers=self._get_headers(account))
         r.raise_for_status()
         return r.json()
 

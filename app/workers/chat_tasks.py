@@ -35,3 +35,14 @@ async def poll_crm_tasks(ctx: dict):
                 logger.error(f"[ChatWorker] Error processing {account.crm_marketplace_name}: {e}")
     
     logger.debug("[ChatWorker] ✅ CRM polling completed")
+
+async def process_chat_event(ctx: dict, notification: dict):
+    from app.services.chat_bridge import ChatBridgeService
+    bridge = ChatBridgeService()
+    nt = notification.get("notificationType")
+    bid = str(notification.get("businessId"))
+    cid = int(notification.get("chatId"))
+    if nt == "CHAT_CREATED":
+        await bridge.handle_chat_created(bid, cid)
+    elif nt == "CHAT_MESSAGE_SENT":
+        await bridge.handle_message_sent(bid, cid, notification.get("messageId"))

@@ -106,23 +106,11 @@ async def receive_yandex_notification(
             await session.commit()
             raise HTTPException(status_code=500, detail=str(e))
 
-    if notification_type == "CHAT_CREATED":
-        try:
-            await ChatBridgeService().handle_chat_created(
-                str(raw_data.get("businessId")), int(raw_data.get("chatId")))
-            return yandex_ok()
-        except Exception as e:
-            logger.error(f"[Webhook] CHAT_CREATED error: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
-
-    if notification_type == "CHAT_MESSAGE_SENT":
-        try:
-            await ChatBridgeService().handle_message_sent(
-                str(raw_data.get("businessId")), int(raw_data.get("chatId")), raw_data.get("messageId"))
-            return yandex_ok()
-        except Exception as e:
-            logger.error(f"[Webhook] CHAT_MESSAGE_SENT error: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+    if notification_type in ("CHAT_CREATED", "CHAT_MESSAGE_SENT"):
+        redis_pool = request.app.state.redis_pool
+        await redis_pool.enqueue_job("process_chat_event", raw_data, _queue_name="arq:queue:chat")
+        logger.info(f"[Webhook] 📥 enqueued chat event {notification_type} chat={raw_data.get('chatId')}")
+        return yandex_ok()   # мгновенно, без внешних вызовов
 
     # Любой другой тип (отзывы, чаты и т.д.) — молча принимаем, чтобы не копить ошибки
     logger.info(f"[Webhook] Ignoring notification type: {notification_type}")
