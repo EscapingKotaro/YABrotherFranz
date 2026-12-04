@@ -121,8 +121,8 @@ class RealYandexClient:
         
         # 🔥 КРИТИЧЕСКИ ВАЖНО: Жесткое преобразование в int. Яндекс требует integer[], а не string[]!
         body = {
-            "orderIds": [int(oid) for oid in order_ids],
-            "fake": True
+            "orderIds": [int(oid) for oid in order_ids]
+     #      "fake": True
         }
         if campaign_ids:
             body["campaignIds"] = [int(cid) for cid in campaign_ids]
@@ -187,8 +187,8 @@ class RealYandexClient:
         
         # 3. Body запроса: ЖЕСТКАЯ типизация в int + fake: True
         payload = {
-            "campaignIds": [int(cid) for cid in campaign_ids],
-            "fake": True  # 🔥 КРИТИЧЕСКИ ВАЖНО, чтобы дашборд видел тестовые заказы
+            "campaignIds": [int(cid) for cid in campaign_ids]
+        #    "fake": True  # 🔥 КРИТИЧЕСКИ ВАЖНО, чтобы дашборд видел тестовые заказы
         }
         
         if statuses:
