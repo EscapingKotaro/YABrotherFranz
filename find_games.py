@@ -208,6 +208,128 @@ def detail_mode(sellable_position_id: str):
 
 
 # ============================================================================
+# РЕЖИМ 3: СТАТИСТИКА ПО ВСЕМУ КАТАЛОГУ
+# ============================================================================
+def stats_mode():
+    """
+    Проходит по всему каталогу и считает:
+    - Всего слотов
+    - Готовых к публикации (publish=True, нет bad_intents, есть цена)
+    - Из них: с описанием / без описания
+    - Разбивка по платформам
+    """
+    cursor = None
+    page = 0
+    total_scanned = 0
+    publishable = 0
+    with_description = 0
+    without_description = 0
+
+    # Разбивка по платформам
+    by_platform = {}
+    # Разбивка по тирам
+    by_tier = {}
+
+    print(f"📊 Считаем статистику по каналу {CHANNEL_ID}")
+    print(f"📡 API: {LOCAL_API_URL}\n")
+    print("⏳ Иду по каталогу...", flush=True)
+
+    while True:
+        page += 1
+        params = {
+            "channel_id": CHANNEL_ID,
+            "limit": 100,
+            "publishing_or_covered": True,  # только готовые к публикации
+        }
+        if cursor:
+            params["cursor"] = cursor
+
+        if page % 10 == 0:
+            print(f"  страница {page}, просканировано: {total_scanned}, готовых: {publishable}", flush=True)
+
+        try:
+            resp = requests.get(LOCAL_API_URL, params=params, timeout=30)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            print(f"\n❌ Ошибка запроса: {e}")
+            break
+
+        if not data.get("success"):
+            print(f"\n❌ API вернул ошибку: {data}")
+            break
+
+        slots = data.get("slots", [])
+        total_scanned += len(slots)
+
+        for slot in slots:
+            publish = slot.get("publish", False)
+            target = slot.get("target")
+            intent = slot.get("intent_reason")
+
+            # Фильтр "готов к публикации"
+            if not publish:
+                continue
+            if not target:
+                continue
+            if intent in BAD_INTENTS:
+                continue
+
+            # Всё, товар готов
+            publishable += 1
+
+            # Описание
+            presentation = slot.get("presentation") or {}
+            text = (presentation.get("text") or "").strip()
+
+            if text:
+                with_description += 1
+            else:
+                without_description += 1
+
+            # Платформа
+            axis = slot.get("axis_values", {})
+            platform = axis.get("platform", "unknown")
+            by_platform[platform] = by_platform.get(platform, 0) + 1
+
+            # Тир
+            tier = axis.get("tier", "unknown")
+            by_tier[tier] = by_tier.get(tier, 0) + 1
+
+        next_cursor = data.get("next_cursor")
+        if not next_cursor:
+            break
+        cursor = next_cursor
+
+    # === ВЫВОД ===
+    print(f"\n{'='*70}")
+    print(f"📊 ИТОГОВАЯ СТАТИСТИКА КАНАЛА {CHANNEL_ID}")
+    print(f"{'='*70}\n")
+
+    print(f"📦 Всего слотов в каталоге:           {total_scanned}")
+    print(f"✅ Готовых к публикации:              {publishable}")
+    print(f"   ├─ С описанием (text):             {with_description}")
+    print(f"   └─ Без описания:                   {without_description}")
+
+    if publishable > 0:
+        pct = (with_description / publishable) * 100
+        print(f"\n📝 Процент с описанием:               {pct:.1f}%")
+
+    print(f"\n🎮 По платформам:")
+    for p, count in sorted(by_platform.items(), key=lambda x: -x[1]):
+        print(f"   {p:12s} → {count}")
+
+    print(f"\n💎 По тирам:")
+    for t, count in sorted(by_tier.items(), key=lambda x: -x[1]):
+        print(f"   {t:12s} → {count}")
+
+    print(f"\n{'='*70}")
+    print(f"🏁 Просмотрено страниц: {page}, всего слотов: {total_scanned}")
+    print(f"{'='*70}\n")
+
+
+
+# ============================================================================
 # MAIN
 # ============================================================================
 if __name__ == "__main__":
@@ -215,10 +337,11 @@ if __name__ == "__main__":
         print("Использование:")
         print("  python3 find_games.py search <запрос>       # поиск (например: gta,ea sports fc)")
         print("  python3 find_games.py detail <ID>           # детали по sellable_position_id")
+        print("  python3 find_games.py stats                 # статистика по всему каталогу")
         sys.exit(1)
-    
+
     mode = sys.argv[1].lower()
-    
+
     if mode == "search":
         if len(sys.argv) < 3:
             print("❌ Укажи запрос: python3 find_games.py search gta")
@@ -229,6 +352,8 @@ if __name__ == "__main__":
             print("❌ Укажи ID: python3 find_games.py detail 14303")
             sys.exit(1)
         detail_mode(sys.argv[2])
+    elif mode == "stats":
+        stats_mode()
     else:
         print(f"❌ Неизвестный режим: {mode}")
         sys.exit(1)
