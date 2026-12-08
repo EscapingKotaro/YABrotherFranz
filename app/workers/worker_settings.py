@@ -12,7 +12,11 @@ logging.basicConfig(
 )
 
 from app.config import settings
-from app.workers.catalog_tasks import sync_catalog_task, process_removal_requests_task
+from app.workers.catalog_tasks import (
+    sync_catalog_task,
+    process_removal_requests_task,
+    restore_stocks_task  # 🔥 ДОБАВИЛИ
+)
 from app.workers.chat_tasks import poll_crm_tasks, process_chat_event   # 🔥 оба
 from app.workers.order_tasks import process_order_task
 
@@ -31,8 +35,12 @@ CRON_JOBS = []
 QUEUE_NAME = "arq:queue"
 
 if worker_role == "catalog":
-    WORKER_FUNCTIONS = [sync_catalog_task, process_removal_requests_task]
+    WORKER_FUNCTIONS = [sync_catalog_task, process_removal_requests_task, restore_stocks_task]
     QUEUE_NAME = "arq:queue:catalog"
+    # 🔥 Крон для восстановления остатков: раз в 20 минут
+    CRON_JOBS = [
+        cron(restore_stocks_task, minute=set(range(0, 60, 20)), run_at_startup=False)
+    ]
 elif worker_role == "chat":
     WORKER_FUNCTIONS = [poll_crm_tasks, process_chat_event]
     QUEUE_NAME = "arq:queue:chat"
@@ -41,9 +49,18 @@ elif worker_role == "fulfillment":
     WORKER_FUNCTIONS = [process_order_task]
     QUEUE_NAME = "arq:queue:fulfillment"
 else:
-    WORKER_FUNCTIONS = [sync_catalog_task, process_removal_requests_task,
-                        poll_crm_tasks, process_chat_event, process_order_task]
+    WORKER_FUNCTIONS = [
+        sync_catalog_task,
+        process_removal_requests_task,
+        restore_stocks_task,  # 🔥 ДОБАВИЛИ
+        poll_crm_tasks,
+        process_chat_event,
+        process_order_task
+    ]
     QUEUE_NAME = "arq:queue"
+    CRON_JOBS = [
+        cron(restore_stocks_task, minute=set(range(0, 60, 20)), run_at_startup=False)
+    ]
 
 
 class WorkerSettings:

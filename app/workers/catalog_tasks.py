@@ -52,3 +52,23 @@ async def process_removal_requests_task(ctx: dict, channel_id: int):
         sync_service = CatalogSyncService()
         result = await sync_service.process_removal_requests(session, channel_id)
         logger.info(f"[CatalogWorker] ✅ Removal requests processed: {result}")
+
+
+# 🔥 НОВАЯ ЗАДАЧА: Восстановление остатков до 100
+async def restore_stocks_task(ctx: dict):
+    """
+    ARQ задача: периодическое восстановление остатков до 100 для активных товаров.
+    Запускается раз в 20 минут.
+    """
+    logger.info("[CatalogWorker] 🔄 Starting stocks restoration task")
+
+    async with async_session_factory() as session:
+        sync_service = CatalogSyncService()
+
+        try:
+            result = await sync_service.restore_stocks_to_100(session)
+            logger.info(f"[CatalogWorker] ✅ Stocks restoration completed: {result}")
+        except Exception as e:
+            logger.error(f"[CatalogWorker] ❌ Error restoring stocks: {e}")
+
+    logger.info("[CatalogWorker] 🔄 Stocks restoration task finished")

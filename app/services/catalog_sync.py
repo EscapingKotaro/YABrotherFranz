@@ -60,6 +60,107 @@ class CatalogSyncService:
             out.append(word.replace(core, new))
         return " ".join(out)
 
+async def restore_stocks_to_100(self, session: AsyncSession) -> dict:
+    """
+    Восстанавливает остатки до 100 для всех активных товаров, у которых refill_allowed == true.
+    """
+    from app.models.catalog import CatalogItem
+    from sqlalchemy import select, and_
+
+    logger.info("[CatalogSync] 🔍 Searching for items to restore stocks...")
+
+    # 1. Получаем все активные товары из БД
+    result = await session.execute(
+        select(CatalogItem).where(
+            and_(
+                CatalogItem.is_active == True,
+                CatalogItem.refill_allowed == True  # 🔥 Только если разрешено пополнение
+            )
+        )
+    )
+    items = result.scalars().all()
+
+    if not items:
+        logger.info("[CatalogSync] ✅ No items to restore")
+        return {"restored": 0, "errors": 0}
+
+    logger.info(f"[CatalogSync] 📦 Found {len(items)} active items with refill_allowed=true")
+
+    # 2. Получаем warehouse ID (один раз для всех)
+    warehouse_id = await self._get_or_create_warehouse_id()
+    if not warehouse_id:
+        logger.error("[CatalogSync] ❌ Cannot get warehouse_id")
+        return {"restored": 0, "errors": len(items)}
+
+    # 3. Формируем пакет для обновления (до 500 SKU за раз)
+    stock_items = []
+    restored_count = 0
+    errors = 0
+
+    for item in items:
+        stock_items.append({
+            "sku": item.shop_sku,  # Наш артикул (cndk-xxx-ps5-p2)
+            "partnerWarehouseId": warehouse_id,
+            "count": 100,  # 🔥 Восстанавливаем до 100
+            "updatedAt": datetime.now(timezone.utc).isoformat()
+        })
+
+        # Пакет по 500 SKU
+        if len(stock_items) >= 500:
+            try:
+                await self.yandex_client.update_stocks(
+                    business_id=self.business_id,
+                    stock_items=stock_items
+                )
+                restored_count += len(stock_items)
+                logger.info(f"[CatalogSync] ✅ Restored {len(stock_items)} items (batch)")
+                stock_items = []
+            except Exception as e:
+                errors += len(stock_items)
+                logger.error(f"[CatalogSync] ❌ Batch error: {e}")
+                stock_items = []
+
+    # 4. Отправляем последний пакет (если есть)
+    if stock_items:
+        try:
+            await self.yandex_client.update_stocks(
+                business_id=self.business_id,
+                stock_items=stock_items
+            )
+            restored_count += len(stock_items)
+            logger.info(f"[CatalogSync] ✅ Restored {len(stock_items)} items (final batch)")
+        except Exception as e:
+            errors += len(stock_items)
+            logger.error(f"[CatalogSync] ❌ Final batch error: {e}")
+
+    return {"restored": restored_count, "errors": errors}
+
+
+    async def _get_or_create_warehouse_id(self) -> Optional[int]:
+        """
+        Получает warehouse_id из конфига или создаёт через API.
+        """
+        # 🔥 Вариант 1: Из конфига (если есть)
+        if hasattr(settings, 'yandex_warehouse_id') and settings.yandex_warehouse_id:
+            return int(settings.yandex_warehouse_id)
+
+        # 🔥 Вариант 2: Получаем через API (кэшируем в БД или Redis)
+        try:
+            warehouses = await self.yandex_client.get_warehouses(self.business_id)
+            warehouse_list = warehouses.get("result", {}).get("warehouses", [])
+
+            if warehouse_list:
+                # Берём первый активный склад
+                warehouse_id = warehouse_list[0].get("id")
+                logger.info(f"[CatalogSync] 📦 Using warehouse_id: {warehouse_id}")
+                return warehouse_id
+
+            logger.error("[CatalogSync] ❌ No warehouses found")
+            return None
+        except Exception as e:
+            logger.error(f"[CatalogSync] ❌ Error getting warehouses: {e}")
+            return None
+
     async def _get_warehouse_id(self, business_id: str) -> int:
         if self._warehouse_id is not None:
             return self._warehouse_id
