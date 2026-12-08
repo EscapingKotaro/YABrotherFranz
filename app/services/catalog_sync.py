@@ -61,80 +61,80 @@ class CatalogSyncService:
             out.append(word.replace(core, new))
         return " ".join(out)
 
-async def restore_stocks_to_100(self, session: AsyncSession) -> dict:
-    """
-    Восстанавливает остатки до 100 для всех активных товаров, у которых refill_allowed == true.
-    """
-    from app.models.catalog import CatalogItem
-    from sqlalchemy import select, and_
+    async def restore_stocks_to_100(self, session: AsyncSession) -> dict:
+        """
+        Восстанавливает остатки до 100 для всех активных товаров, у которых refill_allowed == true.
+        """
+        from app.models.catalog import CatalogItem
+        from sqlalchemy import select, and_
 
-    logger.info("[CatalogSync] 🔍 Searching for items to restore stocks...")
+        logger.info("[CatalogSync] 🔍 Searching for items to restore stocks...")
 
-    # 1. Получаем все активные товары из БД
-    result = await session.execute(
-        select(CatalogItem).where(
-            and_(
-                CatalogItem.is_active == True,
-                CatalogItem.refill_allowed == True  # 🔥 Только если разрешено пополнение
+        # 1. Получаем все активные товары из БД
+        result = await session.execute(
+            select(CatalogItem).where(
+                and_(
+                    CatalogItem.is_active == True,
+                    CatalogItem.refill_allowed == True  # 🔥 Только если разрешено пополнение
+                )
             )
         )
-    )
-    items = result.scalars().all()
+        items = result.scalars().all()
 
-    if not items:
-        logger.info("[CatalogSync] ✅ No items to restore")
-        return {"restored": 0, "errors": 0}
+        if not items:
+            logger.info("[CatalogSync] ✅ No items to restore")
+            return {"restored": 0, "errors": 0}
 
-    logger.info(f"[CatalogSync] 📦 Found {len(items)} active items with refill_allowed=true")
+        logger.info(f"[CatalogSync] 📦 Found {len(items)} active items with refill_allowed=true")
 
-    # 2. Получаем warehouse ID (один раз для всех)
-    warehouse_id = await self._get_or_create_warehouse_id()
-    if not warehouse_id:
-        logger.error("[CatalogSync] ❌ Cannot get warehouse_id")
-        return {"restored": 0, "errors": len(items)}
+        # 2. Получаем warehouse ID (один раз для всех)
+        warehouse_id = await self._get_or_create_warehouse_id()
+        if not warehouse_id:
+            logger.error("[CatalogSync] ❌ Cannot get warehouse_id")
+            return {"restored": 0, "errors": len(items)}
 
-    # 3. Формируем пакет для обновления (до 500 SKU за раз)
-    stock_items = []
-    restored_count = 0
-    errors = 0
+        # 3. Формируем пакет для обновления (до 500 SKU за раз)
+        stock_items = []
+        restored_count = 0
+        errors = 0
 
-    for item in items:
-        stock_items.append({
-            "sku": item.shop_sku,  # Наш артикул (cndk-xxx-ps5-p2)
-            "partnerWarehouseId": warehouse_id,
-            "count": 100,  # 🔥 Восстанавливаем до 100
-            "updatedAt": datetime.now(timezone.utc).isoformat()
-        })
+        for item in items:
+            stock_items.append({
+                "sku": item.shop_sku,  # Наш артикул (cndk-xxx-ps5-p2)
+                "partnerWarehouseId": warehouse_id,
+                "count": 100,  # 🔥 Восстанавливаем до 100
+                "updatedAt": datetime.now(timezone.utc).isoformat()
+            })
 
-        # Пакет по 500 SKU
-        if len(stock_items) >= 500:
+            # Пакет по 500 SKU
+            if len(stock_items) >= 500:
+                try:
+                    await self.yandex_client.update_stocks(
+                        business_id=self.business_id,
+                        stock_items=stock_items
+                    )
+                    restored_count += len(stock_items)
+                    logger.info(f"[CatalogSync] ✅ Restored {len(stock_items)} items (batch)")
+                    stock_items = []
+                except Exception as e:
+                    errors += len(stock_items)
+                    logger.error(f"[CatalogSync] ❌ Batch error: {e}")
+                    stock_items = []
+
+        # 4. Отправляем последний пакет (если есть)
+        if stock_items:
             try:
                 await self.yandex_client.update_stocks(
                     business_id=self.business_id,
                     stock_items=stock_items
                 )
                 restored_count += len(stock_items)
-                logger.info(f"[CatalogSync] ✅ Restored {len(stock_items)} items (batch)")
-                stock_items = []
+                logger.info(f"[CatalogSync] ✅ Restored {len(stock_items)} items (final batch)")
             except Exception as e:
                 errors += len(stock_items)
-                logger.error(f"[CatalogSync] ❌ Batch error: {e}")
-                stock_items = []
+                logger.error(f"[CatalogSync] ❌ Final batch error: {e}")
 
-    # 4. Отправляем последний пакет (если есть)
-    if stock_items:
-        try:
-            await self.yandex_client.update_stocks(
-                business_id=self.business_id,
-                stock_items=stock_items
-            )
-            restored_count += len(stock_items)
-            logger.info(f"[CatalogSync] ✅ Restored {len(stock_items)} items (final batch)")
-        except Exception as e:
-            errors += len(stock_items)
-            logger.error(f"[CatalogSync] ❌ Final batch error: {e}")
-
-    return {"restored": restored_count, "errors": errors}
+        return {"restored": restored_count, "errors": errors}
 
 
     async def _get_or_create_warehouse_id(self) -> Optional[int]:
