@@ -163,6 +163,8 @@ async def update_all_names():
         next_cursor = data.get("next_cursor")
         if not next_cursor:
             break
+        if cursor == next_cursor:
+            break
         cursor = next_cursor
     
     # Отправляем последний batch
