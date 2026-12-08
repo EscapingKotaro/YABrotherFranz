@@ -299,6 +299,8 @@ def stats_mode():
         next_cursor = data.get("next_cursor")
         if not next_cursor:
             break
+        if cursor == next_cursor:
+            break
         cursor = next_cursor
 
     # === ВЫВОД ===
