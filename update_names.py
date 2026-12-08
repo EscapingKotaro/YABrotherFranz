@@ -20,7 +20,10 @@ from app.config import settings
 from sqlalchemy import select
 
 
-LOCAL_API_URL = "http://127.0.0.1:8090/api/sync/cndk-slots"
+LOCAL_API_URL = os.getenv(
+    "LOCAL_API_URL",
+    "http://127.0.0.1:8090/api/sync/cndk-slots"  # дефолт для хоста (find_games.py)
+)
 CHANNEL_ID = 15
 
 
