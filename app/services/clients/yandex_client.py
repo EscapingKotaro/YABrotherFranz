@@ -269,6 +269,89 @@ class RealYandexClient:
         result = response.json()
         logger.info(f"[YANDEX] ✅ Message sent to chat {chat_id}")
         return {"success": True, "response": result}
+
+    @retry_with_backoff(max_retries=3, base_delay=2)
+    async def get_hidden_offers(self, campaign_id: str, limit: int = 500) -> list[str]:
+        """
+        Получить список скрытых товаров.
+        Возвращает список offerId.
+        """
+        account = self._get_account(campaign_id)
+        url = f"/v2/campaigns/{campaign_id}/hidden-offers"
+        params = {"limit": min(limit, 500)}
+
+        all_hidden = []
+        page_token = None
+
+        while True:
+            if page_token:
+                params["pageToken"] = page_token
+
+            r = await self.client.get(url, params=params, headers=self._get_headers(account))
+            r.raise_for_status()
+            result = r.json()
+
+            hidden = result.get("result", {}).get("hiddenOffers", [])
+            all_hidden.extend(h.get("offerId") for h in hidden if h.get("offerId"))
+
+            paging = result.get("result", {}).get("paging", {})
+            page_token = paging.get("nextPageToken")
+            if not page_token:
+                break
+
+        logger.info(f"[YANDEX] 📥 Got {len(all_hidden)} hidden offers for campaign {campaign_id}")
+        return all_hidden
+
+    @retry_with_backoff(max_retries=3, base_delay=2)
+    async def hide_offers(self, campaign_id: str, offer_ids: list[str]) -> dict:
+        """Скрыть товары (до 500 за раз)"""
+        account = self._get_account(campaign_id)
+        url = f"/v2/campaigns/{campaign_id}/hidden-offers"
+
+        # Разбиваем на пакеты по 500
+        results = []
+        for i in range(0, len(offer_ids), 500):
+            batch = offer_ids[i:i+500]
+            payload = {"hiddenOffers": [{"offerId": oid} for oid in batch]}
+
+            logger.info(f"[YANDEX] POST {url} | hiding {len(batch)} offers (batch {i//500 + 1})")
+            r = await self.client.post(url, json=payload, headers=self._get_headers(account))
+            r.raise_for_status()
+            result = r.json()
+
+            if result.get("status") == "ERROR":
+                logger.error(f"[YANDEX] ❌ Hide ERROR: {result}")
+                raise ValueError(f"Yandex Hide Error: {result}")
+
+            results.append(result)
+
+        logger.info(f"[YANDEX] ✅ Hidden {len(offer_ids)} offers")
+        return {"status": "OK", "total_hidden": len(offer_ids)}
+
+    @retry_with_backoff(max_retries=3, base_delay=2)
+    async def unhide_offers(self, campaign_id: str, offer_ids: list[str]) -> dict:
+        """Возобновить показ скрытых товаров (до 500 за раз)"""
+        account = self._get_account(campaign_id)
+        url = f"/v2/campaigns/{campaign_id}/hidden-offers/delete"
+
+        results = []
+        for i in range(0, len(offer_ids), 500):
+            batch = offer_ids[i:i+500]
+            payload = {"hiddenOffers": [{"offerId": oid} for oid in batch]}
+
+            logger.info(f"[YANDEX] POST {url} | unhiding {len(batch)} offers (batch {i//500 + 1})")
+            r = await self.client.post(url, json=payload, headers=self._get_headers(account))
+            r.raise_for_status()
+            result = r.json()
+
+            if result.get("status") == "ERROR":
+                logger.error(f"[YANDEX] ❌ Unhide ERROR: {result}")
+                raise ValueError(f"Yandex Unhide Error: {result}")
+
+            results.append(result)
+
+        logger.info(f"[YANDEX] ✅ Unhidden {len(offer_ids)} offers")
+        return {"status": "OK", "total_unhidden": len(offer_ids)}
     
     @retry_with_backoff(max_retries=3, base_delay=1)
     async def get_chats(

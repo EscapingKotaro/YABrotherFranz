@@ -14,11 +14,12 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# 🔥 СНАЙПЕРСКИЙ РЕЖИМ: Заливаем ТОЛЬКО эти sellable_position_id
-# Остальные 8000+ игр будут проигнорированы.
-ALLOWED_POSITIONS = {
-    "4695", "14643", "14303", "2763", "10031", "5759",
-    "5763", "7543", "8503", "1723", "1727", "3127"
+# 🔥 СНАЙПЕРСКИЙ РЕЖИМ ОТКЛЮЧЕН — публикуем всё что готово
+# ALLOWED_POSITIONS = {...}  # ЗАКОММЕНТИРОВАНО
+
+BAD_INTENTS = {
+    "filtered_out", "no_price", "variant_disabled", "variant_hidden",
+    "product_disabled", "not_publishable", "delisted_confirmed"
 }
 
 
@@ -220,88 +221,66 @@ async def restore_stocks_to_100(self, session: AsyncSession) -> dict:
         return {"success": True, "channels": [ch["id"] for ch in channels]}
     
     async def sync_channel(self, session: AsyncSession, channel_id: int) -> dict:
-        """Основной цикл синхронизации канала с пагинацией для Снайперского режима"""
-        logger.info(f"[CatalogSync] 🎯 Starting SNIPER MODE sync for channel {channel_id}")
-        logger.info(f"[CatalogSync] Allowed IDs: {ALLOWED_POSITIONS}")
-        
+        """Синхронизация канала: публикуем ВСЁ что готово (publish=True, нет bad_intents, есть цена)"""
+        logger.info(f"[CatalogSync] 🚀 Starting FULL sync for channel {channel_id}")
+
         result = await session.execute(select(SyncState).where(SyncState.channel_id == channel_id))
         sync_state = result.scalar_one_or_none()
-        
         if not sync_state:
             logger.error(f"[CatalogSync] SyncState not found for channel {channel_id}")
             return {"success": False, "error": "SyncState not found"}
-        
-        # 🔥 В СНАЙПЕРСКОМ РЕЖИМЕ начинаем с начала каталога
+
         cursor = None
-        
-        target_slots = []
         total_scanned = 0
-        found_ids = set()
-        
-        # 🔥 ЦИКЛ ПАГИНАЦИИ: Проходим по всем страницам пока не найдем все цели
+        total_published = 0
+        total_skipped = 0
+        total_errors = 0
+
+        # 🔥 Идём по ВСЕМУ каталогу
         while True:
             slots_response = await self.cndk_client.get_slots(
                 channel_id=channel_id,
                 cursor=cursor,
                 wait=0,
                 presentation=True,
-                # sellable_position_ids и publishing_or_covered убрали - они не работают
+                publishing_or_covered=True,  # CNDK сам отфильтрует publish=False
             )
-            
+
             slots = slots_response.get("slots", [])
             total_scanned += len(slots)
             next_cursor = slots_response.get("next_cursor")
-            
-            # Ищем наши целевые слоты в текущей странице
-            for s in slots:
-                pos_id = str(s.get("sellable_position_id"))
-                if pos_id in ALLOWED_POSITIONS and pos_id not in found_ids:
-                    target_slots.append(s)
-                    found_ids.add(pos_id)
-                    logger.info(f"[CatalogSync] 🎯 Found target slot: {pos_id}")
-            
-            # 🔥 Если нашли все 12 целей — останавливаемся досрочно
-            if len(found_ids) == len(ALLOWED_POSITIONS):
-                logger.info(f"[CatalogSync] 🎯 Found all {len(target_slots)} target slots early!")
-                break
-            
-            # Если нет следующей страницы — конец каталога
+
+            if total_scanned % 1000 == 0:
+                logger.info(f"[CatalogSync] 📊 Progress: scanned {total_scanned}, published {total_published}, skipped {total_skipped}")
+
+            for slot in slots:
+                # Дополнительная фильтрация на всякий случай
+                if not slot.get("publish", False):
+                    total_skipped += 1
+                    continue
+                if slot.get("intent_reason") in BAD_INTENTS:
+                    total_skipped += 1
+                    continue
+                if not slot.get("target"):
+                    total_skipped += 1
+                    continue
+
+                try:
+                    report = await self._process_slot(session, channel_id, slot)
+                    if report and report["status"] == "published":
+                        total_published += 1
+                except Exception as e:
+                    logger.error(f"[CatalogSync] ❌ Error processing slot {slot.get('id')}: {e}")
+                    total_errors += 1
+                    await session.rollback()
+
             if not next_cursor:
                 break
-            
             cursor = next_cursor
-        
-        logger.info(f"[CatalogSync] 📥 Scanned {total_scanned} total slots, found {len(target_slots)} target slots")
-        
-        sync_state.next_cursor = next_cursor
-        sync_state.last_sync_at = datetime.now(timezone.utc)
-        await session.commit()
-        
-        if not target_slots:
-            logger.warning(f"[CatalogSync] ⚠️ No target slots found in entire catalog")
-            return {"success": True, "processed": 0}
-        
-        stats = {"created": 0, "updated": 0, "withdrawn": 0, "errors": 0}
-        reports = []
-        
-        for slot in target_slots:
-            try:
-                report = await self._process_slot(session, channel_id, slot)
-                if report:
-                    reports.append(report)
-                    if report["status"] == "published":
-                        stats["created" if not report.get("_updated") else "updated"] += 1
-            except Exception as e:
-                logger.error(f"[CatalogSync] ❌ Error processing slot {slot.get('id')}: {e}", exc_info=True)
-                stats["errors"] += 1
-                await session.rollback()
-        
-        if reports:
-            for i in range(0, len(reports), 500):
-                await self.cndk_client.send_listing_reports(channel_id, reports[i:i+500])
-        
-        logger.info(f"[CatalogSync] ✅ Sync completed: {stats}")
-        return {"success": True, **stats}
+
+        logger.info(f"[CatalogSync] ✅ Sync completed: scanned={total_scanned}, published={total_published}, skipped={total_skipped}, errors={total_errors}")
+        return {"success": True, "scanned": total_scanned, "published": total_published, "skipped": total_skipped, "errors": total_errors}
+
     async def _process_slot(self, session: AsyncSession, channel_id: int, slot: dict) -> Optional[dict]:
         """Обработка одного снайперского слота"""
         slot_id = slot["id"]
