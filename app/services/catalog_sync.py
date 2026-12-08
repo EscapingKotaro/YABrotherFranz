@@ -307,6 +307,56 @@ class CatalogSyncService:
         else:
             return await self._create_listing(session, channel_id, slot)
     
+
+    async def _gen_external_id(self, slot: dict) -> str:
+        """Генерирует уникальный SKU с учётом price_group (ps4_only vs ps5)."""
+        sellable_position_id = slot.get("sellable_position_id")
+        axis = slot.get("axis_values", {})
+        platform = axis.get("platform", "other")
+        price_group = axis.get("price_group", "")
+        tier = axis.get("tier", "standard")
+        tier_suffix = "p2" if tier == "premium" else "p2"
+
+        # 🔥 Приоритет: price_group (ps4_only, ps5_only, xbox_one_only и т.д.)
+        if price_group == "ps4_only":
+            console = "ps4"
+        elif price_group == "ps5_only":
+            console = "ps5"
+        elif price_group == "xbox_one_only":
+            console = "xbox_one"
+        elif price_group == "xbox_series_only":
+            console = "xbox_series"
+        elif platform == "psn":
+            console = "ps5"  # кросс-ген ps → маппим на ps5
+        elif platform == "nintendo":
+            console = "switch"
+        elif platform == "xbox":
+            console = "xbox"
+        elif platform == "steam":
+            console = "pc"
+        else:
+            console = platform
+
+        return f"cndk-{sellable_position_id}-{console}-{tier_suffix}"
+
+    async def _get_vendor(self, slot: dict) -> str:
+        """Определяет vendor по платформе."""
+        axis = slot.get("axis_values", {})
+        platform = axis.get("platform", "other")
+        vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
+        return vendor_map.get(platform, "Digital Distribution")
+
+    async def _get_title(self, slot: dict) -> str:
+        """
+        Берёт название из presentation.title (там уже есть 'PS4' или 'PS4/PS5').
+        Fallback: product_variant_name.
+        """
+        presentation = slot.get("presentation") or {}
+        title = presentation.get("title", "").strip()
+        if title:
+            return self._normalize_title(title)
+        raw = slot.get("product_variant_name") or slot.get("product_name") or "Цифровая игра"
+        return self._normalize_title(raw)
     async def _create_listing(self, session: AsyncSession, channel_id: int, slot: dict) -> dict:
         slot_id = slot["id"]
         sellable_position_id = slot.get("sellable_position_id")
@@ -318,14 +368,14 @@ class CatalogSyncService:
         tier = axis.get("tier", "standard")
         console_map = {"psn": "ps5", "nintendo": "switch", "xbox": "xbox", "steam": "pc"}
         console = console_map.get(platform, platform)
-        external_id = f"cndk-{sellable_position_id}-{console}-p2"
+        external_id = await self._gen_external_id(slot)
 
         vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
-        vendor = vendor_map.get(platform, "Digital Distribution")
+        vendor = await self._get_vendor(slot)
 
         # 🔥 НОРМАЛИЗУЕМ НАЗВАНИЕ (EA SPORTS FC -> EA Sports FC)
         raw_title = slot.get("product_variant_name") or slot.get("product_name") or "Цифровая игра"
-        title = self._normalize_title(raw_title)
+        title = await self._get_title(slot)
 
         raw_text = (presentation.get("text") or "").strip()
         description = raw_text if raw_text else "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
