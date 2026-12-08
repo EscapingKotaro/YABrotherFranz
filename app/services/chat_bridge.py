@@ -1,14 +1,60 @@
+#services/chat_bridge.py
 import logging
+from sqlalchemy import select
+
+from app.database import async_session_factory
+from app.models.order import Order
 from app.services.clients.factory import get_yandex_client, get_crm_client
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Кэш контекста чата в процессе API (чтобы не дёргать GET /chat повторно, как требует Яндекс)
+# Кэшируем только базовый контекст чата (customer_name, order_id) —
+# эти данные не меняются после создания чата
 _CHAT_CACHE: dict = {}
+
 
 def _account_by_business(business_id: str):
     return next((a for a in settings.yandex_accounts if str(a.business_id) == str(business_id)), None)
+
+
+async def _load_order_data(order_id) -> dict:
+    """
+    Тянем из БД товар, артикул, цену и код.
+    Вызываем КАЖДЫЙ РАЗ — код появляется после доставки, не раньше.
+    """
+    if not order_id:
+        return {}
+
+    async with async_session_factory() as session:
+        res = await session.execute(
+            select(Order).where(Order.order_id == str(order_id))
+        )
+        order = res.scalar_one_or_none()
+
+    if not order:
+        # Заказ ещё не упал в БД (race condition: CHAT_CREATED пришёл раньше webhook)
+        # Вернёмся к нему на следующем MESSAGE_SENT
+        return {}
+
+    names, articles = [], []
+    for it in (order.items_data or []):
+        if not isinstance(it, dict):
+            continue
+        # Точные ключи из fulfillment.py
+        name = it.get("offerName") or it.get("name")
+        if name:
+            names.append(str(name))
+        art = it.get("offerId") or it.get("sku")
+        if art:
+            articles.append(str(art))
+
+    return {
+        "product_name":    ", ".join(names) if names else None,
+        "product_article": ", ".join(articles) if articles else None,
+        "product_price":   order.total_amount,   # общая цена заказа
+        "code":            order.code_value,     # наш код (пустой до доставки)
+    }
 
 
 class ChatBridgeService:
@@ -20,6 +66,7 @@ class ChatBridgeService:
         acc = _account_by_business(business_id) or settings.yandex_accounts[0]
         marketplace = acc.crm_marketplace_name
 
+        # 1. Контекст чата (кэшируем — он не меняется)
         ctx = _CHAT_CACHE.get(chat_id)
         if not ctx:
             info = await self.yandex.get_chat_by_id(business_id, chat_id)
@@ -30,16 +77,36 @@ class ChatBridgeService:
             ctx = {"customer_name": customer, "order_id": order_id}
             _CHAT_CACHE[chat_id] = ctx
 
+        # 2. Данные заказа (тянем КАЖДЫЙ РАЗ — код может появиться после доставки)
+        od = await _load_order_data(ctx.get("order_id"))
+
+        # 3. Формируем payload для CRM
         payload = {
             "marketplace": marketplace,
             "chat_id": str(chat_id),
             "external_chat_id": str(chat_id),
             "customer_name": ctx["customer_name"],
         }
-        if ctx.get("order_id"):
+
+        # Товар: реальное название из заказа, иначе заглушка
+        if od.get("product_name"):
+            payload["product_name"] = od["product_name"]
+        elif ctx.get("order_id"):
             payload["product_name"] = f"Заказ #{ctx['order_id']}"
-        res = await self.crm.create_chat(payload)   # идемпотентно: create или update
+
+        # 🔥 Новые поля: артикул, цена, код
+        if od.get("product_article"):
+            payload["product_article"] = od["product_article"]
+        if od.get("product_price") is not None:
+            payload["product_price"] = od["product_price"]
+        if od.get("code"):
+            payload["code"] = od["code"]
+
+        res = await self.crm.create_chat(payload)  # идемпотентно: create или update
         return res, marketplace
+
+    # handle_chat_created, handle_message_sent, process_outgoing_messages — БЕЗ ИЗМЕНЕНИЙ
+    # они уже вызывают _ensure_crm_chat, значит новый payload подхватится автоматически
 
     async def handle_chat_created(self, business_id: str, chat_id: int) -> dict:
         res, mp = await self._ensure_crm_chat(business_id, chat_id)
