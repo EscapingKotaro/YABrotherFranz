@@ -48,45 +48,47 @@ class ChatBridgeService:
 
     async def handle_message_sent(self, business_id: str, chat_id: int, message_id) -> dict:
         _, mp = await self._ensure_crm_chat(business_id, chat_id)
-
-        # 🔥 Если messageId невалидный (0/пусто) — запасной путь через историю
-        try:
-            mid = int(message_id)
-        except (TypeError, ValueError):
-            mid = 0
+        try: mid = int(message_id)
+        except (TypeError, ValueError): mid = 0
 
         if mid > 0:
-            msgs = [(await self.yandex.get_message(business_id, chat_id, mid)).get("result", {})]
+            raw = await self.yandex.get_message(business_id, chat_id, mid)
+            logger.info(f"[ChatBridge] 🔍 raw result: {raw.get('result')}")
+            msgs = [raw.get("result", {})]
         else:
-            logger.warning(f"[ChatBridge] ⚠️ messageId={message_id} invalid, fallback to history for chat {chat_id}")
             hist = await self.yandex.get_chat_history(business_id, chat_id, limit=20)
             msgs = hist.get("result", {}).get("messages", [])
 
         batch = []
         for m in msgs:
             sender = (m.get("sender") or "").upper()
-            if sender == "PARTNER":          # не эхо-лупим свои
-                continue
-            crm_sender = "customer" if sender == "CUSTOMER" else "system"
-            ext_id = str(m.get("messageId") or message_id or "")
-            batch.append({
-                "marketplace": mp,
-                "external_chat_id": str(chat_id),
-                "sender": crm_sender,
-                "text": m.get("message", ""),
-                "sent_at": m.get("createdAt"),
-                "external_message_id": ext_id,   # дедуп в batch
-            })
+            text = m.get("message", "")
+            ext = str(m.get("messageId") or message_id or "")
+            logger.info(f"[ChatBridge] 🔍 sender={sender!r} text={text!r}")
+
+            if sender == "PARTNER":
+                # менеджер: add_message (CRM дедупит по тексту)
+                r = await self.crm.add_message({
+                    "marketplace": mp, "external_chat_id": str(chat_id),
+                    "sender": "manager", "text": text,
+                    "sent_at": m.get("createdAt"), "external_message_id": ext,
+                })
+                logger.info(f"[ChatBridge] 🔍 manager add_message resp: {r}")
+            else:
+                batch.append({
+                    "marketplace": mp, "external_chat_id": str(chat_id),
+                    "sender": "customer" if sender == "CUSTOMER" else "system",
+                    "text": text, "sent_at": m.get("createdAt"), "external_message_id": ext,
+                })
 
         if batch:
-            await self.crm.add_messages_batch(batch)
-            logger.info(f"[ChatBridge] ✅ chat={chat_id} added {len(batch)} msg(s)")
-        else:
-            logger.info(f"[ChatBridge] ⏭️ chat={chat_id} nothing to add (all PARTNER/empty)")
+            r = await self.crm.add_messages_batch(batch)
+            logger.info(f"[ChatBridge] 🔍 batch resp: {r}")
         return {"success": True}
 
     async def process_outgoing_messages(self, session, crm_marketplace_name: str, business_id: str) -> dict:
         tasks = (await self.crm.get_pending_tasks(crm_marketplace_name, 50)).get("tasks", [])
+        logger.info(f"[ChatBridge] 📤 {crm_marketplace_name}: {len(tasks)} pending")
         processed = errors = 0
         for t in tasks:
             chat, msg = t.get("chat", {}), t.get("message", {})

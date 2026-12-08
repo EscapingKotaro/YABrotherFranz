@@ -10,31 +10,19 @@ logger = logging.getLogger(__name__)
 
 
 async def poll_crm_tasks(ctx: dict):
-    """
-    ARQ задача: опрос CRM на наличие задач для отправки в Яндекс.
-    Запускается каждые 5 секунд.
-    """
-    logger.debug("[ChatWorker] Polling CRM for pending tasks")
-    
+    logger.info("[ChatWorker] ⏰ poll tick")
     async with async_session_factory() as session:
-        chat_bridge = ChatBridgeService()
-        
-        # Опросить каждый marketplace
+        bridge = ChatBridgeService()
         for account in settings.yandex_accounts:
             try:
-                result = await chat_bridge.process_outgoing_messages(
+                result = await bridge.process_outgoing_messages(
                     session=session,
                     crm_marketplace_name=account.crm_marketplace_name,
-    business_id=account.business_id,
+                    business_id=account.business_id,
                 )
-                
-                if result.get("processed", 0) > 0:
-                    logger.info(f"[ChatWorker] {account.crm_marketplace_name}: {result}")
-            
+                logger.info(f"[ChatWorker] {account.crm_marketplace_name}: {result}")
             except Exception as e:
-                logger.error(f"[ChatWorker] Error processing {account.crm_marketplace_name}: {e}")
-    
-    logger.debug("[ChatWorker] ✅ CRM polling completed")
+                logger.error(f"[ChatWorker] Error {account.crm_marketplace_name}: {e}")
 
 async def process_chat_event(ctx: dict, notification: dict):
     from app.services.chat_bridge import ChatBridgeService
