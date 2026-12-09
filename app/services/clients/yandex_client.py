@@ -404,6 +404,39 @@ class RealYandexClient:
     # ============================================================
     
     @retry_with_backoff(max_retries=3, base_delay=2)
+    async def delete_offer_mappings(
+        self,
+        business_id: str,
+        offer_ids: list[str],
+    ) -> dict:
+        """
+        Удаление карточек из каталога Яндекс Маркета.
+        До 500 SKU за запрос.
+        """
+        account = next((acc for acc in settings.yandex_accounts if str(acc.business_id) == str(business_id)), None)
+        if not account:
+            raise ValueError(f"Unknown business_id: {business_id}")
+
+        url = f"/v2/businesses/{business_id}/offer-mappings/delete"
+        payload = {"offerIds": offer_ids}
+
+        logger.info(f"[YANDEX] POST {url} | deleting {len(offer_ids)} offers")
+
+        response = await self.client.post(url, json=payload, headers=self._get_headers(account))
+        logger.info(f"[YANDEX] 🔥 DELETE RESPONSE: {response.status_code} {response.text}")
+        response.raise_for_status()
+
+        result = response.json()
+        not_deleted = result.get("result", {}).get("notDeletedOfferIds", [])
+        if not_deleted:
+            logger.warning(f"[YANDEX] ⚠️ {len(not_deleted)} offers not deleted: {not_deleted[:10]}...")
+        if result.get("status") == "ERROR":
+            logger.error(f"[YANDEX] ❌ Delete ERROR: {result}")
+            raise ValueError(f"Yandex Delete Error: {result}")
+
+        return result
+
+    @retry_with_backoff(max_retries=3, base_delay=2)
     async def update_offer_mappings(
         self,
         business_id: str,
