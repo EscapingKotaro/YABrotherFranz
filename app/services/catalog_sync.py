@@ -398,13 +398,15 @@ class CatalogSyncService:
 
     def _gen_external_id(self, slot: dict) -> str:
         """
-        Генерирует уникальный SKU в новом формате: cndk-{platform}-{method?}-{game_name}
+        Генерирует уникальный SKU в НОВОМ формате: cndk-{platform}-{method?}-{game_name}
 
         Примеры:
-        - cndk-ps-p3-EA_Sports_FC_27
-        - cndk-sw-Zelda_Tears_of_Kingdom
+        - cndk-ps-p2-EA_Sports_FC_27
+        - cndk-ps-p3-GTA_VI_Ultimate
+        - cndk-sw-Zelda_Tears_of_the_Kingdom
         - cndk-xn-Halo_Infinite
-        - cndk-ps4_only-Little_Nightmares_III
+        - cndk-pc-Cyberpunk_2077
+        - cndk-ps4-Little_Nightmares_III   (только PS4)
         """
         axis = slot.get("axis_values", {})
         platform = axis.get("platform", "").lower()
@@ -420,68 +422,143 @@ class CatalogSyncService:
         }
         platform_code = platform_map.get(platform, platform)
 
-        # Определяем метод для PlayStation
+        # Определяем метод для PlayStation (p2 или p3)
         method = ""
         if platform == "psn":
             method = "-p3" if tier == "premium" else "-p2"
-        elif platform == "nintendo":
-            # Switch 2 vs Switch — по консолям
-            consoles = slot.get("product_variant_consoles", [])
-            if "switch_2" in consoles and "switch" not in consoles:
-                platform_code = "sw2"
-            # Для Switch метод не указываем
+
+        # PS4-only — отдельный случай
+        if price_group == "ps4_only":
+            platform_code = "ps4"
+            method = ""  # для PS4 метод не указываем
+
+        # Switch 2
+        consoles = slot.get("product_variant_consoles", [])
+        if platform == "nintendo" and "switch_2" in consoles and "switch" not in consoles:
+            platform_code = "sw2"
+
+        # Название игры: очищаем от спецсимволов, пробелы -> подчёркивания
+        game_name = slot.get("product_name") or slot.get("product_variant_name") or "Unknown_Game"
+        # Убираем всё кроме букв и цифр, пробелы заменяем на _
+        game_name_clean = re.sub(r'[^A-Za-z0-9\s]', '', game_name)
+        game_name_clean = re.sub(r'\s+', '_', game_name_clean.strip())
+
+        return f"cndk-{platform_code}{method}-{game_name_clean}"
+
+    def _build_offer_payload(self, slot: dict, external_id: str) -> dict:
+        """
+        Единый метод формирования payload для Яндекса.
+        Включает все 14 доп. характеристик для рейтинга 90.
+        Используется и в _create_listing, и в _update_listing.
+        """
+        axis = slot.get("axis_values", {})
+        platform = axis.get("platform", "").lower()
+        tier = axis.get("tier", "").lower()
+        price_group = axis.get("price_group", "")
+        presentation = slot.get("presentation") or {}
+
+        # === ЗАГОЛОВОК ===
+        raw_title = (presentation.get("title") or
+                     slot.get("product_variant_name") or
+                     slot.get("product_name") or
+                     "Цифровая игра")
+        title = self._normalize_title(raw_title)
+
+        # === ОПИСАНИЕ ===
+        raw_text = (presentation.get("text") or "").strip()
+        description = raw_text if raw_text else "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
+
+        # === КАРТИНКИ ===
+        pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
+
+        # === VENDOR ===
+        vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
+        vendor = vendor_map.get(platform, "Digital Distribution")
+
+        # === ПЛАТФОРМА (для характеристик) ===
+        platform_display_map = {
+            "psn": "PlayStation",
+            "nintendo": "Nintendo Switch",
+            "xbox": "Xbox",
+            "steam": "PC",
+        }
+        platform_display = platform_display_map.get(platform, "Unknown")
 
         # PS4-only
         if price_group == "ps4_only":
-            platform_code = "ps4_only"
+            platform_display = "PlayStation 4"
 
-        # Название игры без пробелов и спецсимволов
-        game_name = slot.get("product_name", "")
-        # Убираем пробелы, двоеточия, дефисы, приводим к нижнему регистру
-        game_name = re.sub(r'[^\w]', '', game_name.lower())
+        # Switch 2
+        consoles = slot.get("product_variant_consoles", [])
+        if platform == "nintendo" and "switch_2" in consoles and "switch" not in consoles:
+            platform_display = "Nintendo Switch 2"
 
-        return f"cndk-{platform_code}{method}-{game_name}"
+        # === ЖАНР И СЕРИЯ ===
+        product_name = slot.get("product_name") or slot.get("product_variant_name") or title
+        series = product_name.split(":")[0].split(" – ")[0].split(" - ")[0].strip()
+        genre = "Action"  # дефолт для игр
 
-    async def _get_vendor(self, slot: dict) -> str:
-        """Определяет vendor по платформе."""
-        axis = slot.get("axis_values", {})
-        platform = axis.get("platform", "other")
-        vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
-        return vendor_map.get(platform, "Digital Distribution")
+        # === ЛОКАЛИЗАЦИЯ ===
+        has_ru = slot.get("has_russian_language", False)
+        localization = "Русский" if has_ru else "Английский"
 
-    async def _get_title(self, slot: dict) -> str:
-        """
-        Берёт название из presentation.title (там уже есть 'PS4' или 'PS4/PS5').
-        Fallback: product_variant_name.
-        """
-        presentation = slot.get("presentation") or {}
-        title = presentation.get("title", "").strip()
-        if title:
-            return self._normalize_title(title)
-        raw = slot.get("product_variant_name") or slot.get("product_name") or "Цифровая игра"
-        return self._normalize_title(raw)
+        # === ТИП ИЗДАНИЯ ===
+        edition_type = "Premium Edition" if tier == "premium" else "Standard Edition"
 
+        return {
+            "offer": {
+                "offerId": external_id,
+                "name": title[:256],
+                "marketCategoryId": 70299218,
+                "category": "Видеоигры",
+                "vendor": vendor,
+                "description": description[:4000],
+                "pictures": pictures[:10],
+                "downloadable": True,
+                "type": "DEFAULT",
+                "adult": False,
+                "markingDeclared": False,
+                # 🔥 14 ДОПОЛНИТЕЛЬНЫХ ХАРАКТЕРИСТИК для рейтинга 90
+                "parameters": [
+                    {"name": "Жанр", "value": genre},
+                    {"name": "Игровая серия", "value": series},
+                    {"name": "Возрастное ограничение", "value": "18+"},
+                    {"name": "Единиц в одной упаковке", "value": "1"},
+                    {"name": "Количество упаковок", "value": "1"},
+                    {"name": "Платформа", "value": platform_display},
+                    {"name": "Вид поставки", "value": "Электронный ключ"},
+                    {"name": "Локализация", "value": localization},
+                    {"name": "Тип издания", "value": edition_type},
+                    {"name": "Издание", "value": product_name},
+                    {"name": "Сервис активации", "value": "Без сервиса активации"},
+                    {"name": "Территория активации", "value": "Все страны"},
+                    {"name": "Инструкция по активации", "value": "После оплаты вы получите письмо с кодом активации и подробной инструкцией на указанный email. Следуйте инструкции для получения игры."},
+                    {"name": "Системные требования", "value": f"Требуется {platform_display}"},
+                ]
+            },
+            "mapping": {"cardStatus": "NO_CARD_NEED_CONTENT"},
+        }
 
     async def _create_listing(self, session: AsyncSession, channel_id: int, slot: dict) -> dict:
         slot_id = slot["id"]
         sellable_position_id = slot.get("sellable_position_id")
+        target = slot.get("target", {})
 
         external_id = self._gen_external_id(slot)
-        vendor = self._get_vendor(slot)
-        title = self._get_title(slot)
+        yandex_offer_mapping = self._build_offer_payload(slot, external_id)
+
+        title = yandex_offer_mapping["offer"]["name"]
+        description = yandex_offer_mapping["offer"]["description"]
+        pictures = yandex_offer_mapping["offer"]["pictures"]
 
         logger.info(f"[CatalogSync] 🚀 Creating Yandex offer: {external_id}")
-        logger.info(f"[CatalogSync] 📝 Title: '{title}' | Vendor: {vendor} | Price: {slot.get('target', {}).get('amount')} {slot.get('target', {}).get('currency')}")
-
-        # 🔥 ИСПОЛЬЗУЕМ НОВЫЙ МЕТОД
-        yandex_offer_mapping = self._build_offer_params(slot, title, vendor, external_id)
+        logger.info(f"[CatalogSync] 📝 Title: '{title}' | Price: {target.get('amount')} {target.get('currency')}")
 
         business_id = settings.yandex_accounts[0].business_id
         try:
             await self.yandex_client.update_offer_mappings(business_id, [yandex_offer_mapping])
             logger.info(f"[YANDEX] ✅ Offer created/updated {external_id}")
 
-            target = slot.get("target", {})
             price_value = float(target.get("amount", 0))
             yandex_currency = "RUR" if target.get("currency", "RUB") == "RUB" else target.get("currency", "RUB")
             await self.yandex_client.update_prices(business_id, [{
@@ -490,8 +567,7 @@ class CatalogSyncService:
             }])
             logger.info(f"[YANDEX] ✅ Price {price_value} {yandex_currency} set for {external_id}")
 
-            # ОСТАТКИ ПО 100
-            wh_id = self._get_warehouse_id(business_id)
+            wh_id = await self._get_warehouse_id(business_id)
             await self.yandex_client.update_stocks(business_id, [{
                 "sku": external_id,
                 "partnerWarehouseId": wh_id,
@@ -502,7 +578,8 @@ class CatalogSyncService:
         except Exception as e:
             logger.error(f"[YANDEX] ❌ Failed to process offer {external_id}: {e}")
             raise e
-        # 🔥 СОХРАНЕНИЕ В БД БЕЗ ON CONFLICT (SELECT -> UPDATE/INSERT)
+
+        # СОХРАНЕНИЕ В БД
         existing_item = (await session.execute(
             select(CatalogItem).where(
                 CatalogItem.channel_id == channel_id,
@@ -564,25 +641,17 @@ class CatalogSyncService:
         }
 
     async def _update_listing(self, session: AsyncSession, channel_id: int, slot: dict, existing_listing: dict) -> dict:
-        """Реальный апдейт в Яндексе: карточка + цена + остатки."""
+        """Реальный апдейт в Яндексе: карточка + цена + остатки + ВСЕ 14 ХАРАКТЕРИСТИК"""
         slot_id = slot["id"]
-        external_id = existing_listing["external_id"]
-        presentation = slot.get("presentation") or {}
         target = slot.get("target", {})
-        axis = slot.get("axis_values", {})
 
-        raw_title = slot.get("product_variant_name") or slot.get("product_name") or "Цифровая игра"
-        title = self._normalize_title(raw_title)
-        raw_text = (presentation.get("text") or "").strip()
-        description = raw_text if raw_text else "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
-        pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
-        platform = axis.get("platform", "other")
-        vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
-        vendor = vendor_map.get(platform, "Digital Distribution")
+        # 🔥 ВАЖНО: для update берём external_id из БД (он уже был создан по новой формуле)
+        external_id = existing_listing["external_id"]
 
-
-        yandex_offer_mapping = self._build_offer_params(slot, title, vendor, external_id)
-
+        yandex_offer_mapping = self._build_offer_payload(slot, external_id)
+        title = yandex_offer_mapping["offer"]["name"]
+        description = yandex_offer_mapping["offer"]["description"]
+        pictures = yandex_offer_mapping["offer"]["pictures"]
 
         business_id = settings.yandex_accounts[0].business_id
         try:
@@ -599,7 +668,7 @@ class CatalogSyncService:
                 "count": self.STOCK_COUNT,
                 "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
             }])
-            logger.info(f"[YANDEX] ✅ Updated offer+price+stock {external_id} | Price {price_value} | Stock {self.STOCK_COUNT}")
+            logger.info(f"[YANDEX] ✅ Updated offer+price+stock+params {external_id}")
         except Exception as e:
             logger.error(f"[YANDEX] ❌ Failed to update offer {external_id}: {e}")
             raise e
@@ -622,6 +691,26 @@ class CatalogSyncService:
             "price_sellable_position_id": slot["sellable_position_id"],
             "reported_price": target, "_updated": True,
         }
+
+    async def _get_vendor(self, slot: dict) -> str:
+        """Определяет vendor по платформе."""
+        axis = slot.get("axis_values", {})
+        platform = axis.get("platform", "other")
+        vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
+        return vendor_map.get(platform, "Digital Distribution")
+
+    async def _get_title(self, slot: dict) -> str:
+        """
+        Берёт название из presentation.title (там уже есть 'PS4' или 'PS4/PS5').
+        Fallback: product_variant_name.
+        """
+        presentation = slot.get("presentation") or {}
+        title = presentation.get("title", "").strip()
+        if title:
+            return self._normalize_title(title)
+        raw = slot.get("product_variant_name") or slot.get("product_name") or "Цифровая игра"
+        return self._normalize_title(raw)
+
     
     async def _withdraw_listing(self, session: AsyncSession, channel_id: int, slot: dict, existing_listing: dict) -> dict:
         """Снятие карточки с продажи"""
