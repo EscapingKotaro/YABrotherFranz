@@ -278,7 +278,7 @@ class CatalogSyncService:
                     await session.rollback()
 
 
-                if max_items and processed >= max_items:
+                if max_items and total_published >= max_items:
                     logger.info(f"[CatalogSync] Reached limit {max_items}, stopping")
                     break
 
