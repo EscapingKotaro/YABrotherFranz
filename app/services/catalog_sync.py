@@ -236,6 +236,9 @@ class CatalogSyncService:
         total_skipped = 0
         total_errors = 0
 
+        max_items = 7  # или установи нужное число, например 100
+
+
         # 🔥 Идём по ВСЕМУ каталогу
         while True:
             slots_response = await self.cndk_client.get_slots(
@@ -274,6 +277,11 @@ class CatalogSyncService:
                     total_errors += 1
                     await session.rollback()
 
+
+                if max_items and processed >= max_items:
+                    logger.info(f"[CatalogSync] Reached limit {max_items}, stopping")
+                    break
+
             if not next_cursor:
                 break
             cursor = next_cursor
@@ -307,37 +315,132 @@ class CatalogSyncService:
         else:
             return await self._create_listing(session, channel_id, slot)
     
-
-    async def _gen_external_id(self, slot: dict) -> str:
-        """Генерирует уникальный SKU с учётом price_group (ps4_only vs ps5)."""
-        sellable_position_id = slot.get("sellable_position_id")
+    def _build_offer_params(self, slot: dict, title: str, vendor: str, external_id: str) -> dict:
+        """
+        Построение параметров карточки с доп. характеристиками для рейтинга 90.
+        """
         axis = slot.get("axis_values", {})
-        platform = axis.get("platform", "other")
+        platform = axis.get("platform", "").lower()
+
+        # Маппинг платформ для характеристик
+        platform_map = {
+            "psn": "PlayStation",
+            "nintendo": "Nintendo Switch",
+            "xbox": "Xbox",
+            "steam": "PC",
+        }
+        platform_name = platform_map.get(platform, "Unknown")
+
+        # Определяем Switch 2
+        consoles = slot.get("product_variant_consoles", [])
+        if "switch_2" in consoles and "switch" not in consoles:
+            platform_name = "Nintendo Switch 2"
+
+        # PS4-only
         price_group = axis.get("price_group", "")
-        tier = axis.get("tier", "standard")
-        tier_suffix = "p2" if tier == "premium" else "p2"
-
-        # 🔥 Приоритет: price_group (ps4_only, ps5_only, xbox_one_only и т.д.)
         if price_group == "ps4_only":
-            console = "ps4"
-        elif price_group == "ps5_only":
-            console = "ps5"
-        elif price_group == "xbox_one_only":
-            console = "xbox_one"
-        elif price_group == "xbox_series_only":
-            console = "xbox_series"
-        elif platform == "psn":
-            console = "ps5"  # кросс-ген ps → маппим на ps5
-        elif platform == "nintendo":
-            console = "switch"
-        elif platform == "xbox":
-            console = "xbox"
-        elif platform == "steam":
-            console = "pc"
-        else:
-            console = platform
+            platform_name = "PlayStation 4"
 
-        return f"cndk-{sellable_position_id}-{console}-{tier_suffix}"
+        # Жанр и серия из product_type_identifier или названия
+        product_type = slot.get("product_type_identifier", "")
+        genre = "Action"  # дефолт, можно маппить по product_type
+        series = title.split(":")[0].split(" – ")[0]  # берём первую часть названия
+
+        # Локализация
+        has_ru = slot.get("has_russian_language", False)
+        localization = "Русский" if has_ru else "Английский"
+
+        # Возрастное ограничение (можно маппить по axis или хардкодить)
+        age_rating = "18+"  # дефолт для игр
+
+        # Тип издания
+        tier = axis.get("tier", "").lower()
+        edition_type = "Premium Edition" if tier == "premium" else "Standard Edition"
+
+        presentation = slot.get("presentation") or {}
+        raw_text = (presentation.get("text") or "").strip()
+        description = raw_text if raw_text else "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
+        pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
+
+        return {
+            "offer": {
+                "offerId": external_id,
+                "name": title[:256],
+                "marketCategoryId": 70299218,
+                "category": "Видеоигры",
+                "vendor": vendor,
+                "description": description[:4000],
+                "pictures": pictures[:10],
+                "downloadable": True,
+                "type": "DEFAULT",
+                "adult": False,
+                "markingDeclared": False,
+                # 🔥 ДОПОЛНИТЕЛЬНЫЕ ХАРАКТЕРИСТИКИ для рейтинга 90
+                "parameters": [
+                    {"id": "genre", "value": genre},
+                    {"id": "series", "value": series},
+                    {"id": "age_rating", "value": age_rating},
+                    {"id": "units_per_package", "value": "1"},
+                    {"id": "packages", "value": "1"},
+                    {"id": "platform", "value": platform_name},
+                    {"id": "delivery_type", "value": "Электронный ключ"},
+                    {"id": "localization", "value": localization},
+                    {"id": "edition_type", "value": edition_type},
+                    {"id": "edition", "value": title},
+                    {"id": "activation_service", "value": "Без сервиса активации"},
+                    {"id": "activation_territory", "value": "Все страны"},
+                    {"id": "activation_instructions", "value": "После оплаты вы получите электронный код активации на email. Перейдите по ссылке в инструкции и активируйте ключ в соответствующем сервисе (PlayStation Store, Nintendo eShop, Xbox Store или Steam)."},
+                    {"id": "system_requirements", "value": f"Требуется {platform_name}"},
+                ]
+            },
+            "mapping": {"cardStatus": "NO_CARD_NEED_CONTENT"}
+        }
+
+    def _gen_external_id(self, slot: dict) -> str:
+        """
+        Генерирует уникальный SKU в новом формате: cndk-{platform}-{method?}-{game_name}
+
+        Примеры:
+        - cndk-ps-p3-EA_Sports_FC_27
+        - cndk-sw-Zelda_Tears_of_Kingdom
+        - cndk-xn-Halo_Infinite
+        - cndk-ps4_only-Little_Nightmares_III
+        """
+        axis = slot.get("axis_values", {})
+        platform = axis.get("platform", "").lower()
+        tier = axis.get("tier", "").lower()
+        price_group = axis.get("price_group", "")
+
+        # Маппинг платформ
+        platform_map = {
+            "psn": "ps",
+            "nintendo": "sw",
+            "xbox": "xn",
+            "steam": "pc",
+        }
+        platform_code = platform_map.get(platform, platform)
+
+        # Определяем метод для PlayStation
+        method = ""
+        if platform == "psn":
+            method = "-p3" if tier == "premium" else "-p2"
+        elif platform == "nintendo":
+            # Switch 2 vs Switch — по консолям
+            consoles = slot.get("product_variant_consoles", [])
+            if "switch_2" in consoles and "switch" not in consoles:
+                platform_code = "sw2"
+            # Для Switch метод не указываем
+
+        # PS4-only
+        if price_group == "ps4_only":
+            platform_code = "ps4_only"
+
+        # Название игры без пробелов и спецсимволов
+        game_name = slot.get("product_name", "")
+        # Убираем пробелы, двоеточия, дефисы, приводим к нижнему регистру
+        game_name = re.sub(r'[^\w]', '', game_name.lower())
+
+        return f"cndk-{platform_code}{method}-{game_name}"
 
     async def _get_vendor(self, slot: dict) -> str:
         """Определяет vendor по платформе."""
@@ -357,55 +460,28 @@ class CatalogSyncService:
             return self._normalize_title(title)
         raw = slot.get("product_variant_name") or slot.get("product_name") or "Цифровая игра"
         return self._normalize_title(raw)
+
+
     async def _create_listing(self, session: AsyncSession, channel_id: int, slot: dict) -> dict:
         slot_id = slot["id"]
         sellable_position_id = slot.get("sellable_position_id")
-        presentation = slot.get("presentation") or {}
-        target = slot.get("target", {})
-        axis = slot.get("axis_values", {})
 
-        platform = axis.get("platform", "other")
-        tier = axis.get("tier", "standard")
-        console_map = {"psn": "ps5", "nintendo": "switch", "xbox": "xbox", "steam": "pc"}
-        console = console_map.get(platform, platform)
-        external_id = await self._gen_external_id(slot)
-
-        vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
-        vendor = await self._get_vendor(slot)
-
-        # 🔥 НОРМАЛИЗУЕМ НАЗВАНИЕ (EA SPORTS FC -> EA Sports FC)
-        raw_title = slot.get("product_variant_name") or slot.get("product_name") or "Цифровая игра"
-        title = await self._get_title(slot)
-
-        raw_text = (presentation.get("text") or "").strip()
-        description = raw_text if raw_text else "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
-        pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
+        external_id = self._gen_external_id(slot)
+        vendor = self._get_vendor(slot)
+        title = self._get_title(slot)
 
         logger.info(f"[CatalogSync] 🚀 Creating Yandex offer: {external_id}")
-        logger.info(f"[CatalogSync] 📝 Title: '{title}' | Vendor: {vendor} | Images: {len(pictures)} | Price: {target.get('amount')} {target.get('currency')}")
+        logger.info(f"[CatalogSync] 📝 Title: '{title}' | Vendor: {vendor} | Price: {slot.get('target', {}).get('amount')} {slot.get('target', {}).get('currency')}")
 
-        yandex_offer_mapping = {
-            "offer": {
-                "offerId": external_id,
-                "name": title[:256],
-                "marketCategoryId": 70299218,
-                "category": "Видеоигры",
-                "vendor": vendor,
-                "description": description[:4000],
-                "pictures": pictures[:10],
-                "downloadable": True,
-                "type": "DEFAULT",
-                "adult": False,
-                "markingDeclared": False,
-            },
-            "mapping": {"cardStatus": "NO_CARD_NEED_CONTENT"},
-        }
+        # 🔥 ИСПОЛЬЗУЕМ НОВЫЙ МЕТОД
+        yandex_offer_mapping = self._build_offer_params(slot, title, vendor, external_id)
 
         business_id = settings.yandex_accounts[0].business_id
         try:
             await self.yandex_client.update_offer_mappings(business_id, [yandex_offer_mapping])
             logger.info(f"[YANDEX] ✅ Offer created/updated {external_id}")
 
+            target = slot.get("target", {})
             price_value = float(target.get("amount", 0))
             yandex_currency = "RUR" if target.get("currency", "RUB") == "RUB" else target.get("currency", "RUB")
             await self.yandex_client.update_prices(business_id, [{
@@ -414,8 +490,8 @@ class CatalogSyncService:
             }])
             logger.info(f"[YANDEX] ✅ Price {price_value} {yandex_currency} set for {external_id}")
 
-            # 🔥 ОСТАТКИ ПО 100
-            wh_id = await self._get_warehouse_id(business_id)
+            # ОСТАТКИ ПО 100
+            wh_id = self._get_warehouse_id(business_id)
             await self.yandex_client.update_stocks(business_id, [{
                 "sku": external_id,
                 "partnerWarehouseId": wh_id,
@@ -426,7 +502,6 @@ class CatalogSyncService:
         except Exception as e:
             logger.error(f"[YANDEX] ❌ Failed to process offer {external_id}: {e}")
             raise e
-
         # 🔥 СОХРАНЕНИЕ В БД БЕЗ ON CONFLICT (SELECT -> UPDATE/INSERT)
         existing_item = (await session.execute(
             select(CatalogItem).where(
@@ -505,16 +580,9 @@ class CatalogSyncService:
         vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
         vendor = vendor_map.get(platform, "Digital Distribution")
 
-        yandex_offer_mapping = {
-            "offer": {
-                "offerId": external_id, "name": title[:256],
-                "marketCategoryId": 70299218, "category": "Видеоигры",
-                "vendor": vendor, "description": description[:4000],
-                "pictures": pictures[:10], "downloadable": True,
-                "type": "DEFAULT", "adult": False, "markingDeclared": False,
-            },
-            "mapping": {"cardStatus": "NO_CARD_NEED_CONTENT"},
-        }
+
+        yandex_offer_mapping = self._build_offer_params(slot, title, vendor, external_id)
+
 
         business_id = settings.yandex_accounts[0].business_id
         try:
