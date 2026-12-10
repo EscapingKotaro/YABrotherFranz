@@ -237,7 +237,11 @@ class CatalogSyncService:
         # ФАЗА 1: Собираем все валидные слоты в память
         # ==========================================
         target_slots = []
+        page = 0
+        seen_cursors = set()
+
         while True:
+            page += 1
             slots_response = await self.cndk_client.get_slots(
                 channel_id=channel_id,
                 cursor=cursor,
@@ -250,6 +254,8 @@ class CatalogSyncService:
             total_scanned += len(slots)
             next_cursor = slots_response.get("next_cursor")
 
+            logger.info(f"[CatalogSync] 📄 Page {page}: got {len(slots)} slots, total_scanned={total_scanned}, valid={len(target_slots)}")
+
             for slot in slots:
                 if not slot.get("publish", False):
                     continue
@@ -259,11 +265,23 @@ class CatalogSyncService:
                     continue
                 target_slots.append(slot)
 
+            # 🔥 ЗАЩИТА ОТ ЗАЦИКЛИВАНИЯ
             if not next_cursor:
+                logger.info("[CatalogSync] ✅ No next_cursor, pagination complete")
                 break
+
+            if next_cursor in seen_cursors:
+                logger.warning(f"[CatalogSync] ⚠️ Cursor loop detected! {next_cursor} already seen. Stopping pagination.")
+                break
+
+            if len(slots) == 0:
+                logger.warning("[CatalogSync] ⚠️ Empty page but next_cursor present. Stopping to avoid infinite loop.")
+                break
+
+            seen_cursors.add(next_cursor)
             cursor = next_cursor
 
-        logger.info(f"[CatalogSync] 📥 Phase 1 done: scanned {total_scanned}, found {len(target_slots)} valid slots")
+        logger.info(f"[CatalogSync] 📥 Phase 1 done: scanned {total_scanned} slots in {page} pages, found {len(target_slots)} valid slots")
 
         # ==========================================
         # ФАЗА 2: Считаем делители для группировки
