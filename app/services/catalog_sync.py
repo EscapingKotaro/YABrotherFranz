@@ -435,7 +435,6 @@ class CatalogSyncService:
 
     async def _create_listing(self, session: AsyncSession, channel_id: int, slot: dict) -> dict:
         slot_id = slot["id"]
-        slot["_group_id"] = group.id
         sellable_position_id = slot.get("sellable_position_id")
         target = slot.get("target", {})
 
@@ -456,6 +455,7 @@ class CatalogSyncService:
             ).order_by(Group.id).limit(1)
         )
         group = result.scalar_one_or_none()
+        slot["_group_id"] = group.id
 
         if not group:
             # Создаем новую группу
