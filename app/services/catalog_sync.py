@@ -14,33 +14,28 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# 🔥 СНАЙПЕРСКИЙ РЕЖИМ ОТКЛЮЧЕН — публикуем всё что готово
-# ALLOWED_POSITIONS = {...}  # ЗАКОММЕНТИРОВАНО
-
 BAD_INTENTS = {
     "filtered_out", "no_price", "variant_disabled", "variant_hidden",
     "product_disabled", "not_publishable", "delisted_confirmed"
 }
 
-
-
-
 class CatalogSyncService:
     """
     Сервис синхронизации каталога CNDK → Яндекс Маркет.
     """
-    
+
     def __init__(self):
         self.cndk_client = get_cndk_client()
         self.yandex_client = get_yandex_client()
         self._warehouse_id = None
+        self._slot_group_ids = {}
 
     STOCK_COUNT = 100
     _ABBREV = {
-            "EA","FC","PS","PS1","PS2","PS3","PS4","PS5","GTA","DLC","PC","XBOX",
-            "VR","RPG","GOTY","HD","4K","8K","PLUS","PRO","ULTRA","ONLINE","I","II",
-            "III","IV","V","VI","VII","VIII","IX","X","XI","XII","XIII",
-        }
+        "EA","FC","PS","PS1","PS2","PS3","PS4","PS5","GTA","DLC","PC","XBOX",
+        "VR","RPG","GOTY","HD","4K","8K","PLUS","PRO","ULTRA","ONLINE","I","II",
+        "III","IV","V","VI","VII","VIII","IX","X","XI","XII","XIII",
+    }
     _SMALL = {"of","the","and","a","an","for","to","in","on","or","at","by","de","la","du"}
 
     def _normalize_title(self, raw: str) -> str:
@@ -61,106 +56,83 @@ class CatalogSyncService:
             out.append(word.replace(core, new))
         return " ".join(out)
 
+    def _format_title(self, raw_title: str) -> str:
+        """Форматирует название: сокращает консоли и подгоняет длину под 60-120 символов."""
+        title = self._normalize_title(raw_title)
+
+        # Сокращения консолей
+        replacements = [
+            ("Playstation 4 / Playstation 5", "PS4 PS5"),
+            ("PlayStation 4 / PlayStation 5", "PS4 PS5"),
+            ("Playstation 4", "PS4"),
+            ("PlayStation 4", "PS4"),
+            ("Playstation 5", "PS5"),
+            ("PlayStation 5", "PS5"),
+            ("Nintendo Switch", "Switch"),
+        ]
+        for old, new in replacements:
+            title = title.replace(old, new)
+
+        # Подгонка длины 60-120 символов
+        if len(title) > 120:
+            title = title[:117].rsplit(" ", 1)[0] + "..."
+        elif len(title) < 60:
+            suffix = " | Цифровая версия"
+            if len(title) + len(suffix) <= 120:
+                title += suffix
+            if len(title) < 60:
+                suffix2 = " + Игра в подарок"
+                if len(title) + len(suffix2) <= 120:
+                    title += suffix2
+
+        return title
+
     async def restore_stocks_to_100(self, session: AsyncSession) -> dict:
-        """
-        Восстанавливает остатки до 100 для всех активных товаров, у которых refill_allowed == true.
-        """
-        from app.models.catalog import CatalogItem
-        from sqlalchemy import select, and_
-
         logger.info("[CatalogSync] 🔍 Searching for items to restore stocks...")
-
-        # 1. Получаем все активные товары из БД
         result = await session.execute(
-            select(CatalogItem).where(
-                and_(
-                    CatalogItem.is_active == True,
-                    CatalogItem.refill_allowed == True  # 🔥 Только если разрешено пополнение
-                )
-            )
+            select(CatalogItem).where(CatalogItem.publish == True)
         )
         items = result.scalars().all()
 
         if not items:
-            logger.info("[CatalogSync] ✅ No items to restore")
             return {"restored": 0, "errors": 0}
 
-        logger.info(f"[CatalogSync] 📦 Found {len(items)} active items with refill_allowed=true")
+        business_id = settings.yandex_accounts[0].business_id
+        warehouse_id = await self._get_warehouse_id(business_id)
 
-        # 2. Получаем warehouse ID (один раз для всех)
-        warehouse_id = await self._get_or_create_warehouse_id()
-        if not warehouse_id:
-            logger.error("[CatalogSync] ❌ Cannot get warehouse_id")
-            return {"restored": 0, "errors": len(items)}
-
-        # 3. Формируем пакет для обновления (до 500 SKU за раз)
         stock_items = []
         restored_count = 0
         errors = 0
 
         for item in items:
+            # Берем external_id из связанного Listing или генерируем, если есть shop_sku
+            sku = getattr(item, "shop_sku", None) or getattr(item, "external_id", None)
+            if not sku: continue
+
             stock_items.append({
-                "sku": item.shop_sku,  # Наш артикул (cndk-xxx-ps5-p2)
+                "sku": sku,
                 "partnerWarehouseId": warehouse_id,
-                "count": 100,  # 🔥 Восстанавливаем до 100
+                "count": 100,
                 "updatedAt": datetime.now(timezone.utc).isoformat()
             })
 
-            # Пакет по 500 SKU
             if len(stock_items) >= 500:
                 try:
-                    await self.yandex_client.update_stocks(
-                        business_id=self.business_id,
-                        stock_items=stock_items
-                    )
+                    await self.yandex_client.update_stocks(business_id=business_id, stock_items=stock_items)
                     restored_count += len(stock_items)
-                    logger.info(f"[CatalogSync] ✅ Restored {len(stock_items)} items (batch)")
                     stock_items = []
                 except Exception as e:
                     errors += len(stock_items)
-                    logger.error(f"[CatalogSync] ❌ Batch error: {e}")
                     stock_items = []
 
-        # 4. Отправляем последний пакет (если есть)
         if stock_items:
             try:
-                await self.yandex_client.update_stocks(
-                    business_id=self.business_id,
-                    stock_items=stock_items
-                )
+                await self.yandex_client.update_stocks(business_id=business_id, stock_items=stock_items)
                 restored_count += len(stock_items)
-                logger.info(f"[CatalogSync] ✅ Restored {len(stock_items)} items (final batch)")
-            except Exception as e:
+            except Exception:
                 errors += len(stock_items)
-                logger.error(f"[CatalogSync] ❌ Final batch error: {e}")
 
         return {"restored": restored_count, "errors": errors}
-
-
-    async def _get_or_create_warehouse_id(self) -> Optional[int]:
-        """
-        Получает warehouse_id из конфига или создаёт через API.
-        """
-        # 🔥 Вариант 1: Из конфига (если есть)
-        if hasattr(settings, 'yandex_warehouse_id') and settings.yandex_warehouse_id:
-            return int(settings.yandex_warehouse_id)
-
-        # 🔥 Вариант 2: Получаем через API (кэшируем в БД или Redis)
-        try:
-            warehouses = await self.yandex_client.get_warehouses(self.business_id)
-            warehouse_list = warehouses.get("result", {}).get("warehouses", [])
-
-            if warehouse_list:
-                # Берём первый активный склад
-                warehouse_id = warehouse_list[0].get("id")
-                logger.info(f"[CatalogSync] 📦 Using warehouse_id: {warehouse_id}")
-                return warehouse_id
-
-            logger.error("[CatalogSync] ❌ No warehouses found")
-            return None
-        except Exception as e:
-            logger.error(f"[CatalogSync] ❌ Error getting warehouses: {e}")
-            return None
 
     async def _get_warehouse_id(self, business_id: str) -> int:
         if self._warehouse_id is not None:
@@ -170,23 +142,16 @@ class CatalogSyncService:
             whs = resp.get("result", {}).get("warehouses", [])
             self._warehouse_id = whs[0]["id"] if whs else 1
         except Exception as e:
-            logger.warning(f"[CatalogSync] ⚠️ Could not fetch warehouses ({e}), defaulting to 1")
             self._warehouse_id = 1
         return self._warehouse_id
-    
+
     async def initialize_module(self, session: AsyncSession) -> dict:
-        """Инициализация модуля при старте"""
         logger.info("[CatalogSync] Initializing module...")
-        
         me_response = await self.cndk_client.get_me()
         channels = me_response.get("channels", [])
-        
         if not channels:
-            logger.warning("[CatalogSync] No channels available")
             return {"success": False, "error": "No channels"}
-        
-        logger.info(f"[CatalogSync] ✅ Found {len(channels)} channels")
-        
+
         declaration = {
             "declaration_revision": 1,
             "operations": [{"name": "sync_slots", "expected_interval_minutes": 15}],
@@ -195,121 +160,86 @@ class CatalogSyncService:
             "promotes_cards": False,
             "reuses_reserve_cards": False,
         }
-        
         await self.cndk_client.declare_module(declaration)
-        
+
         for channel in channels:
             channel_id = channel["id"]
             result = await session.execute(select(SyncState).where(SyncState.channel_id == channel_id))
             state = result.scalar_one_or_none()
-            
             if not state:
                 state = SyncState(channel_id=channel_id)
                 session.add(state)
                 await session.commit()
-            
+
             executor_state = {
                 "executor_state_revision": state.executor_state_revision,
                 "enabled": channel.get("enabled", True),
                 "write_capable": True,
-                "preview_profile": None,
-                "withheld_work_kinds": {},
             }
             await self.cndk_client.put_executor_state(channel_id, executor_state)
-        
-        logger.info("[CatalogSync] ✅ Module initialized")
+
         return {"success": True, "channels": [ch["id"] for ch in channels]}
-    
+
     async def sync_channel(self, session: AsyncSession, channel_id: int) -> dict:
-        """Синхронизация канала: публикуем ВСЁ что готово"""
         logger.info(f"[CatalogSync] 🚀 Starting FULL sync for channel {channel_id}")
 
         result = await session.execute(select(SyncState).where(SyncState.channel_id == channel_id))
         sync_state = result.scalar_one_or_none()
         if not sync_state:
-            logger.error(f"[CatalogSync] SyncState not found for channel {channel_id}")
             return {"success": False, "error": "SyncState not found"}
 
         cursor = None
         total_scanned = 0
-
-        # ==========================================
-        # ФАЗА 1: Собираем все валидные слоты в память
-        # ==========================================
         target_slots = []
         page = 0
         seen_cursors = set()
 
+        # ФАЗА 1: Сбор слотов
         while True:
             page += 1
             slots_response = await self.cndk_client.get_slots(
-                channel_id=channel_id,
-                cursor=cursor,
-                wait=0,
-                presentation=True,
-                publishing_or_covered=True,
+                channel_id=channel_id, cursor=cursor, wait=0,
+                presentation=True, publishing_or_covered=True,
             )
-
             slots = slots_response.get("slots", [])
             total_scanned += len(slots)
             next_cursor = slots_response.get("next_cursor")
 
-            logger.info(f"[CatalogSync] 📄 Page {page}: got {len(slots)} slots, total_scanned={total_scanned}, valid={len(target_slots)}")
-
             for slot in slots:
-                if not slot.get("publish", False):
-                    continue
-                if slot.get("intent_reason") in BAD_INTENTS:
-                    continue
-                if not slot.get("target"):
-                    continue
+                if not slot.get("publish", False): continue
+                if slot.get("intent_reason") in BAD_INTENTS: continue
+                if not slot.get("target"): continue
                 target_slots.append(slot)
 
-            # 🔥 ЗАЩИТА ОТ ЗАЦИКЛИВАНИЯ
-            if not next_cursor:
-                logger.info("[CatalogSync] ✅ No next_cursor, pagination complete")
+            if not next_cursor or next_cursor in seen_cursors or len(slots) == 0:
                 break
-
-            if next_cursor in seen_cursors:
-                logger.warning(f"[CatalogSync] ⚠️ Cursor loop detected! {next_cursor} already seen. Stopping pagination.")
-                break
-
-            if len(slots) == 0:
-                logger.warning("[CatalogSync] ⚠️ Empty page but next_cursor present. Stopping to avoid infinite loop.")
-                break
-
             seen_cursors.add(next_cursor)
             cursor = next_cursor
 
-        logger.info(f"[CatalogSync] 📥 Phase 1 done: scanned {total_scanned} slots in {page} pages, found {len(target_slots)} valid slots")
+        logger.info(f"[CatalogSync] 📥 Phase 1 done: found {len(target_slots)} valid slots")
 
         # ==========================================
-        # ФАЗА 2: Считаем делители для группировки
+        # ФАЗА 2: Группировка ровно по 30 штук
         # ==========================================
-        from collections import defaultdict
-        spids_by_fam = defaultdict(list)
-        for s in target_slots:
-            spids_by_fam[self._platform_family(s)].append(int(s.get("sellable_position_id") or 0))
+        GROUP_SIZE = 30
+        # Сортируем по платформе и названию, чтобы похожие игры были рядом
+        target_slots.sort(key=lambda s: (self._platform_family(s), s.get("product_name", "")))
 
-        self._group_divisors = {}
-        for fam, ids in spids_by_fam.items():
-            if not ids:
-                continue
-            ids.sort()
-            span = ids[-1] - ids[0] + 1            # размах ID этой консоли
-            want_groups = max(1, round(len(ids) / 25))  # цель: ~25 штук в группе
-            self._group_divisors[fam] = max(1, span // want_groups)
-        logger.info(f"[CatalogSync] 🧩 Group divisors: {self._group_divisors}")
+        self._slot_group_ids = {}
+        for i in range(0, len(target_slots), GROUP_SIZE):
+            chunk = target_slots[i:i+GROUP_SIZE]
+            first_slot = chunk[0]
+            fam = self._platform_family(first_slot)
+            group_name = f"grp-{fam}-{i // GROUP_SIZE}"
+            for s in chunk:
+                self._slot_group_ids[s["id"]] = group_name
 
-        # ==========================================
-        # ФАЗА 3: Отправляем слоты в Яндекс
-        # ==========================================
+        logger.info(f"[CatalogSync] 🧩 Created groups of {GROUP_SIZE} items")
+
+        # ФАЗА 3: Отправка в Яндекс
         total_published = 0
-        total_skipped = total_scanned - len(target_slots)
         total_errors = 0
-
-        max_items = 400  # Ограничение для теста. Для полного залива поставь None
-
+        max_items = 400  # Ограничение для теста
         limit = max_items if max_items else len(target_slots)
 
         for slot in target_slots[:limit]:
@@ -325,108 +255,77 @@ class CatalogSyncService:
         sync_state.last_sync_at = datetime.now(timezone.utc)
         await session.commit()
 
-        logger.info(f"[CatalogSync] ✅ Sync completed: published={total_published}, skipped={total_skipped}, errors={total_errors}")
-        return {"success": True, "scanned": total_scanned, "published": total_published, "skipped": total_skipped, "errors": total_errors}
+        return {"success": True, "published": total_published, "errors": total_errors}
 
     async def _process_slot(self, session: AsyncSession, channel_id: int, slot: dict) -> Optional[dict]:
-        """Обработка одного снайперского слота"""
         slot_id = slot["id"]
-        publish = slot.get("publish", False)
         withdraw = slot.get("withdraw", False)
         stale = slot.get("stale", False)
         reason = slot.get("reason")
         presentation = slot.get("presentation") or {}
         presentation_reason = presentation.get("reason")
-        
+
         listings = slot.get("listings", [])
         existing_listing = next((l for l in listings if l.get("status") not in ["removed"]), None)
-        
-        if stale and not withdraw:
-            return None
+
+        if stale and not withdraw: return None
         if withdraw:
             return await self._withdraw_listing(session, channel_id, slot, existing_listing) if existing_listing else None
-        if not publish or reason or presentation_reason:
-            logger.warning(f"[CatalogSync] ⚠️ Slot {slot_id} skipped: publish={publish}, reason={reason}")
-            return None
-        
+        if reason or presentation_reason: return None
+
         if existing_listing:
             return await self._update_listing(session, channel_id, slot, existing_listing)
         else:
             return await self._create_listing(session, channel_id, slot)
-    
+
     def _build_offer_params(self, slot: dict, title: str, vendor: str, external_id: str) -> dict:
-        """
-        Построение параметров карточки с реальными parameterValues для рейтинга 90+.
-        Все ID взяты из POST /v2/category/70299218/parameters.
-        """
         axis = slot.get("axis_values", {})
         platform = axis.get("platform", "").lower()
         tier = axis.get("tier", "").lower()
         price_group = axis.get("price_group", "")
         presentation = slot.get("presentation") or {}
 
-        # === БАЗОВЫЕ ДАННЫЕ ===
+        # === ОПИСАНИЕ (с заменой \n на <br> для форматирования) ===
         raw_text = (presentation.get("text") or "").strip()
-        description = raw_text if raw_text else "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
+        if raw_text:
+            description = raw_text.replace("\n\n", "<br><br>").replace("\n", "<br>")
+        else:
+            description = "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
+
+        # === КАРТИНКИ (берем все до 30 штук, чтобы не терять инфографику) ===
         pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
 
-        # === product_name для серии и издания ===
         product_name = slot.get("product_name") or slot.get("product_variant_name") or title
 
-        # =========================================================
-        # ПАРАМЕТРЫ (parameterValues) — реальные ID из Яндекса
-        # =========================================================
         parameter_values = []
-
-        # 1. Жанр (id: 45130450, ENUM, multivalue) — дефолт "экшн"
-        parameter_values.append({"parameterId": 45130450, "valueId": 50208421})  # экшн
-
-        # 2. Игровая серия (id: 45130731, ENUM, allowCustomValues) — название игры
-        parameter_values.append({"parameterId": 45130731, "value": product_name[:100]})
-
-        # 3. Возрастное ограничение (id: 22393017, ENUM) — 18+
+        parameter_values.append({"parameterId": 45130450, "valueId": 50208421})  # Жанр: экшн
+        parameter_values.append({"parameterId": 45130731, "value": product_name[:100]}) # Серия
         parameter_values.append({"parameterId": 22393017, "valueId": 40466776})  # 16+
+        parameter_values.append({"parameterId": 14805583, "value": "1"}) # Единиц в упаковке
+        parameter_values.append({"parameterId": 33663230, "value": "1"}) # Кол-во упаковок
 
-        # 4. Единиц в одной упаковке (id: 14805583, NUMERIC) — 1 шт
-        parameter_values.append({"parameterId": 14805583, "value": "1"})
-
-        # 5. Количество упаковок (id: 33663230, NUMERIC) — 1
-        parameter_values.append({"parameterId": 33663230, "value": "1"})
-
-        # 6. Платформа (id: 45128695, ENUM, multivalue)
-        # Маппинг на реальные valueId из справочника Яндекса
         platform_value_id = self._get_platform_value_id(platform, price_group, slot)
         if platform_value_id:
             parameter_values.append({"parameterId": 45128695, "valueId": platform_value_id})
 
-        # 7. Вид поставки (id: 37693330, ENUM) — электронный ключ
-        parameter_values.append({"parameterId": 37693330, "valueId": 39982970})  # электронный ключ
+        parameter_values.append({"parameterId": 37693330, "valueId": 39982970})  # Электронный ключ
 
-        # 8. Локализация (id: 27142411, ENUM) — из has_russian_language
         has_ru = slot.get("has_russian_language", False)
         if has_ru:
             parameter_values.append({"parameterId": 27142411, "valueId": 41823994})  # полностью на русском
         else:
-            parameter_values.append({"parameterId": 27142411, "valueId": 28729028})  # английский язык
+            parameter_values.append({"parameterId": 27142411, "valueId": 28729028})  # английский
 
-        # 9. Тип издания (id: 45132091, ENUM, multivalue) — из tier
-        # always: цифровое (50219208)
         parameter_values.append({"parameterId": 45132091, "valueId": 50219208})  # цифровое
         if tier == "premium":
             parameter_values.append({"parameterId": 45132091, "valueId": 50219210})  # коллекционное
         else:
             parameter_values.append({"parameterId": 45132091, "valueId": 50219212})  # стандартное
 
-        # 10. Издание (id: 45130810, ENUM, allowCustomValues) — название игры
-        parameter_values.append({"parameterId": 45130810, "value": product_name[:100]})
-
-        # 11. Сервис активации (id: 37972050, ENUM) — без сервиса
+        parameter_values.append({"parameterId": 45130810, "value": product_name[:100]}) # Издание
         parameter_values.append({"parameterId": 37972050, "valueId": 50218425})  # без сервиса активации
-
-        # 12. Территория активации (id: 37919810, ENUM) — все страны
         parameter_values.append({"parameterId": 37919810, "valueId": 39017223})  # все страны
 
-        # 13. Инструкция по активации (id: 16382542, TEXT)
         activation_text = (
             "После оплаты вам придет электронный код подтверждения на указанный email. "
             "Свяжитесь с нами через чат с продавцом, и наш оператор поможет активировать "
@@ -434,151 +333,104 @@ class CatalogSyncService:
         )
         parameter_values.append({"parameterId": 16382542, "value": activation_text})
 
-        # 14. Системные требования (id: 83913097, TEXT) — консоль
         platform_display = self._get_platform_display(platform, price_group, slot)
-        sys_req_text = f"Требуется {platform_display}. Наличие аккаунта в соответствующем магазине (PlayStation Store, Nintendo eShop, Xbox Store или Steam) и подключения к интернету."
+        sys_req_text = f"Требуется {platform_display}. Наличие аккаунта в соответствующем магазине и подключения к интернету."
         parameter_values.append({"parameterId": 83913097, "value": sys_req_text})
 
-        # 15. Название группы вариантов (id: 200, TEXT) — склейка карточек по 20-30 штук
+        # Группа вариантов (ровно по 30 штук)
         parameter_values.append({"parameterId": 200, "value": self._gen_group_id(slot)})
 
         return {
             "offer": {
                 "offerId": external_id,
                 "name": title[:256],
-                "marketCategoryId": 70299218,  # Видеоигры
+                "marketCategoryId": 70299218,
                 "vendor": vendor,
                 "description": description[:6000],
-                "pictures": pictures[:10],
+                "pictures": pictures[:30],  # 🔥 Отдаем до 30 картинок
                 "downloadable": True,
                 "type": "DEFAULT",
                 "adult": False,
                 "markingDeclared": False,
-                # 🔥 ПРАВИЛЬНОЕ ПОЛЕ: parameterValues (не parameters!)
                 "parameterValues": parameter_values,
             },
             "mapping": {"cardStatus": "NO_CARD_NEED_CONTENT"},
         }
 
     def _get_platform_value_id(self, platform: str, price_group: str, slot: dict) -> int:
-        """Возвращает valueId для параметра Платформа (id: 45128695)"""
         consoles = slot.get("product_variant_consoles", [])
-
         if platform == "psn":
-            if price_group == "ps4_only":
-                return 50197069   # PlayStation 4
-            else:
-                return 50197080   # PlayStation 5
+            return 50197069 if price_group == "ps4_only" else 50197080
         elif platform == "nintendo":
-            if "switch_2" in consoles and "switch" not in consoles:
-                return 72552698   # Nintendo Switch 2
-            else:
-                return 50197065   # Nintendo Switch
+            return 72552698 if ("switch_2" in consoles and "switch" not in consoles) else 50197065
         elif platform == "xbox":
-            # Проверяем консоль
-            if "xbox_one" in consoles and "xbox_series" not in consoles:
-                return 50197072   # Xbox One
-            elif "xbox_series" in consoles and "xbox_one" in consoles:
-                return 50197084   # Xbox Series X|S
-            elif "xbox_series" in consoles:
-                return 50303615   # Xbox Series X
-            else:
-                return 50197084   # Xbox Series X|S (default)
+            if "xbox_one" in consoles and "xbox_series" not in consoles: return 50197072
+            elif "xbox_series" in consoles and "xbox_one" in consoles: return 50197084
+            elif "xbox_series" in consoles: return 50303615
+            else: return 50197084
         elif platform == "steam":
-            return 50197066       # PC
-
+            return 50197066
         return None
 
     def _get_vendor_sync(self, slot: dict) -> str:
-        """Синхронная версия для _build_offer_params"""
-        axis = slot.get("axis_values", {})
-        platform = axis.get("platform", "other")
-        vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
-        return vendor_map.get(platform, "Digital Distribution")
+        platform = (slot.get("axis_values") or {}).get("platform", "other")
+        return {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}.get(platform, "Digital Distribution")
 
     def _get_platform_display(self, platform: str, price_group: str, slot: dict) -> str:
-        """Человекочитаемое название платформы для текстовых полей"""
         consoles = slot.get("product_variant_consoles", [])
-
         if platform == "psn":
-            if price_group == "ps4_only":
-                return "PlayStation 4"
-            return "PlayStation 4 / PlayStation 5"
+            return "PlayStation 4" if price_group == "ps4_only" else "PlayStation 4 / PlayStation 5"
         elif platform == "nintendo":
-            if "switch_2" in consoles and "switch" not in consoles:
-                return "Nintendo Switch 2"
-            return "Nintendo Switch"
+            return "Nintendo Switch 2" if ("switch_2" in consoles and "switch" not in consoles) else "Nintendo Switch"
         elif platform == "xbox":
-            if "xbox_one" in consoles and "xbox_series" not in consoles:
-                return "Xbox One"
-            elif "xbox_series" in consoles and "xbox_one" in consoles:
-                return "Xbox One / Xbox Series X|S"
+            if "xbox_one" in consoles and "xbox_series" not in consoles: return "Xbox One"
+            elif "xbox_series" in consoles and "xbox_one" in consoles: return "Xbox One / Xbox Series X|S"
             return "Xbox Series X|S"
         elif platform == "steam":
             return "PC (Steam)"
         return "Unknown"
 
     def _platform_family(self, slot: dict) -> str:
-        """Возвращает семью консоли (ps, sw, xn, pc) для группировки."""
         platform = (slot.get("axis_values") or {}).get("platform", "other").lower()
         return {"psn": "ps", "nintendo": "sw", "xbox": "xn", "steam": "pc"}.get(platform, platform)
 
     def _gen_group_id(self, slot: dict) -> str:
-        """Генерирует ID группы вариантов (параметр 200)."""
-        fam = self._platform_family(slot)
-        d = getattr(self, "_group_divisors", {}).get(fam, 1)
-        spid = int(slot.get("sellable_position_id") or 0)
-        return f"grp-{fam}-{spid // d}"
+        """Берет предпосчитанный ID группы из Фазы 2"""
+        return self._slot_group_ids.get(slot.get("id"), "default")
 
     def _gen_external_id(self, slot: dict) -> str:
-        """
-        Генерирует уникальный SKU в НОВОМ формате: cndk-{platform}-{method?}-{game_name}
-
-        Примеры:
-        - cndk-ps-p2-EA_Sports_FC_27
-        - cndk-ps-p3-GTA_VI_Ultimate
-        - cndk-sw-Zelda_Tears_of_the_Kingdom
-        - cndk-xn-Halo_Infinite
-        - cndk-pc-Cyberpunk_2077
-        - cndk-ps4-Little_Nightmares_III   (только PS4)
-        """
+        """Генерирует SKU с четким указанием консоли (ps4/ps5) и метода (p2/p3)"""
         axis = slot.get("axis_values", {})
         platform = axis.get("platform", "").lower()
         tier = axis.get("tier", "").lower()
         price_group = axis.get("price_group", "")
+        consoles = slot.get("product_variant_consoles", [])
 
-        # Маппинг платформ
-        platform_map = {
-            "psn": "ps",
-            "nintendo": "sw",
-            "xbox": "xn",
-            "steam": "pc",
-        }
-        platform_code = platform_map.get(platform, platform)
+        # 1. Консоль
+        if platform == "psn":
+            platform_code = "ps4" if price_group == "ps4_only" else "ps5"
+        elif platform == "nintendo":
+            platform_code = "sw2" if ("switch_2" in consoles and "switch" not in consoles) else "sw"
+        elif platform == "xbox":
+            platform_code = "xn1" if ("xbox_one" in consoles and "xbox_series" not in consoles) else "xns"
+        elif platform == "steam":
+            platform_code = "pc"
+        else:
+            platform_code = platform
 
-        # Определяем метод для PlayStation (p2 или p3)
+        # 2. Метод (p2/p3 для PS, prem/norm для остальных)
         method = ""
         if platform == "psn":
             method = "-p3" if tier == "premium" else "-p2"
+        elif platform in ("nintendo", "xbox"):
+            method = "-prem" if tier == "premium" else "-norm"
 
-        # PS4-only — отдельный случай
-        if price_group == "ps4_only":
-            platform_code = "ps4"
-            method = ""  # для PS4 метод не указываем
-
-        # Switch 2
-        consoles = slot.get("product_variant_consoles", [])
-        if platform == "nintendo" and "switch_2" in consoles and "switch" not in consoles:
-            platform_code = "sw2"
-
-        # Название игры: очищаем от спецсимволов, пробелы -> подчёркивания
+        # 3. Название игры
         game_name = slot.get("product_name") or slot.get("product_variant_name") or "Unknown_Game"
-        # Убираем всё кроме букв и цифр, пробелы заменяем на _
         game_name_clean = re.sub(r'[^A-Za-z0-9\s]', '', game_name)
         game_name_clean = re.sub(r'\s+', '_', game_name_clean.strip())
 
         return f"cndk-{platform_code}{method}-{game_name_clean}"
-
 
     async def _create_listing(self, session: AsyncSession, channel_id: int, slot: dict) -> dict:
         slot_id = slot["id"]
@@ -586,107 +438,53 @@ class CatalogSyncService:
         target = slot.get("target", {})
 
         title = self._get_title(slot)
-
         external_id = self._gen_external_id(slot)
         yandex_offer_mapping = self._build_offer_params(slot, title, self._get_vendor_sync(slot), external_id)
+
         description = yandex_offer_mapping["offer"]["description"]
         pictures = yandex_offer_mapping["offer"]["pictures"]
-
-        logger.info(f"[CatalogSync] 🚀 Creating Yandex offer: {external_id}")
-        logger.info(f"[CatalogSync] 📝 Title: '{title}' | Price: {target.get('amount')} {target.get('currency')}")
 
         business_id = settings.yandex_accounts[0].business_id
         try:
             await self.yandex_client.update_offer_mappings(business_id, [yandex_offer_mapping])
-            logger.info(f"[YANDEX] ✅ Offer created/updated {external_id}")
-
             price_value = float(target.get("amount", 0))
             yandex_currency = "RUR" if target.get("currency", "RUB") == "RUB" else target.get("currency", "RUB")
-            await self.yandex_client.update_prices(business_id, [{
-                "offerId": external_id,
-                "price": {"value": price_value, "currencyId": yandex_currency},
-            }])
-            logger.info(f"[YANDEX] ✅ Price {price_value} {yandex_currency} set for {external_id}")
+            await self.yandex_client.update_prices(business_id, [{"offerId": external_id, "price": {"value": price_value, "currencyId": yandex_currency}}])
 
             wh_id = await self._get_warehouse_id(business_id)
-            await self.yandex_client.update_stocks(business_id, [{
-                "sku": external_id,
-                "partnerWarehouseId": wh_id,
-                "count": self.STOCK_COUNT,
-                "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-            }])
-            logger.info(f"[YANDEX] ✅ Stock {self.STOCK_COUNT} set for {external_id} (warehouse {wh_id})")
+            await self.yandex_client.update_stocks(business_id, [{"sku": external_id, "partnerWarehouseId": wh_id, "count": self.STOCK_COUNT, "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}])
         except Exception as e:
             logger.error(f"[YANDEX] ❌ Failed to process offer {external_id}: {e}")
             raise e
 
-        # СОХРАНЕНИЕ В БД
-        existing_item = (await session.execute(
-            select(CatalogItem).where(
-                CatalogItem.channel_id == channel_id,
-                CatalogItem.channel_slot_id == slot_id,
-            )
-        )).scalar_one_or_none()
+        # Сохранение в БД
+        existing_item = (await session.execute(select(CatalogItem).where(CatalogItem.channel_id == channel_id, CatalogItem.channel_slot_id == slot_id))).scalar_one_or_none()
         if existing_item:
             existing_item.sellable_position_id = sellable_position_id
             existing_item.product_name = slot.get("product_name")
-            existing_item.product_variant_name = slot.get("product_variant_name")
             existing_item.target_amount = target.get("amount")
-            existing_item.target_currency = target.get("currency")
             existing_item.presentation_title = title
             existing_item.presentation_text = description
             existing_item.presentation_gallery = pictures
             existing_item.publish = True
         else:
-            session.add(CatalogItem(
-                channel_id=channel_id, channel_slot_id=slot_id,
-                sellable_position_id=sellable_position_id,
-                product_name=slot.get("product_name"),
-                product_variant_name=slot.get("product_variant_name"),
-                target_amount=target.get("amount"), target_currency=target.get("currency"),
-                presentation_title=title, presentation_text=description,
-                presentation_gallery=pictures, publish=True,
-            ))
+            session.add(CatalogItem(channel_id=channel_id, channel_slot_id=slot_id, sellable_position_id=sellable_position_id, product_name=slot.get("product_name"), product_variant_name=slot.get("product_variant_name"), target_amount=target.get("amount"), target_currency=target.get("currency"), presentation_title=title, presentation_text=description, presentation_gallery=pictures, publish=True))
 
-        existing_listing = (await session.execute(
-            select(Listing).where(Listing.external_id == external_id)
-        )).scalar_one_or_none()
+        existing_listing = (await session.execute(select(Listing).where(Listing.external_id == external_id))).scalar_one_or_none()
         if existing_listing:
             existing_listing.covered_channel_slot_ids = [slot_id]
-            existing_listing.price_sellable_position_id = sellable_position_id
             existing_listing.status = "published"
             existing_listing.reported_price_amount = target.get("amount")
-            existing_listing.reported_price_currency = target.get("currency")
             existing_listing.presentation_title = title
-            existing_listing.presentation_text = description
-            existing_listing.presentation_images = pictures
-            existing_listing.consecutive_error_count = 0
         else:
-            session.add(Listing(
-                channel_id=channel_id, external_id=external_id,
-                covered_channel_slot_ids=[slot_id],
-                price_sellable_position_id=sellable_position_id,
-                status="published",
-                reported_price_amount=target.get("amount"),
-                reported_price_currency=target.get("currency"),
-                presentation_title=title, presentation_text=description,
-                presentation_images=pictures,
-            ))
+            session.add(Listing(channel_id=channel_id, external_id=external_id, covered_channel_slot_ids=[slot_id], price_sellable_position_id=sellable_position_id, status="published", reported_price_amount=target.get("amount"), reported_price_currency=target.get("currency"), presentation_title=title, presentation_text=description, presentation_images=pictures))
         await session.commit()
 
-        return {
-            "report_id": f"{external_id}:{datetime.now(timezone.utc).isoformat()}",
-            "external_id": external_id, "status": "published",
-            "covered": [slot_id], "price_sellable_position_id": sellable_position_id,
-            "reported_price": target, "_updated": False,
-        }
+        return {"report_id": f"{external_id}:{datetime.now(timezone.utc).isoformat()}", "external_id": external_id, "status": "published", "covered": [slot_id], "price_sellable_position_id": sellable_position_id, "reported_price": target, "_updated": False}
 
     async def _update_listing(self, session: AsyncSession, channel_id: int, slot: dict, existing_listing: dict) -> dict:
-        """Реальный апдейт в Яндексе: карточка + цена + остатки + ВСЕ 14 ХАРАКТЕРИСТИК"""
         slot_id = slot["id"]
         target = slot.get("target", {})
-
-        # 🔥 ВАЖНО: для update берём external_id из БД (он уже был создан по новой формуле)
         external_id = existing_listing["external_id"]
 
         title = self._get_title(slot)
@@ -699,80 +497,38 @@ class CatalogSyncService:
             await self.yandex_client.update_offer_mappings(business_id, [yandex_offer_mapping])
             price_value = float(target.get("amount", 0))
             yandex_currency = "RUR" if target.get("currency", "RUB") == "RUB" else target.get("currency", "RUB")
-            await self.yandex_client.update_prices(business_id, [{
-                "offerId": external_id,
-                "price": {"value": price_value, "currencyId": yandex_currency},
-            }])
+            await self.yandex_client.update_prices(business_id, [{"offerId": external_id, "price": {"value": price_value, "currencyId": yandex_currency}}])
             wh_id = await self._get_warehouse_id(business_id)
-            await self.yandex_client.update_stocks(business_id, [{
-                "sku": external_id, "partnerWarehouseId": wh_id,
-                "count": self.STOCK_COUNT,
-                "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-            }])
-            logger.info(f"[YANDEX] ✅ Updated offer+price+stock+params {external_id}")
+            await self.yandex_client.update_stocks(business_id, [{"sku": external_id, "partnerWarehouseId": wh_id, "count": self.STOCK_COUNT, "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}])
         except Exception as e:
             logger.error(f"[YANDEX] ❌ Failed to update offer {external_id}: {e}")
             raise e
 
-        existing_listing_obj = (await session.execute(
-            select(Listing).where(Listing.external_id == external_id)
-        )).scalar_one_or_none()
+        existing_listing_obj = (await session.execute(select(Listing).where(Listing.external_id == external_id))).scalar_one_or_none()
         if existing_listing_obj:
             existing_listing_obj.reported_price_amount = target.get("amount")
-            existing_listing_obj.reported_price_currency = target.get("currency")
             existing_listing_obj.presentation_title = title
             existing_listing_obj.presentation_text = description
             existing_listing_obj.presentation_images = pictures
             await session.commit()
 
-        return {
-            "report_id": f"{external_id}:{datetime.now(timezone.utc).isoformat()}",
-            "external_id": external_id, "status": "published",
-            "covered": existing_listing.get("covered_channel_slot_ids", [slot_id]),
-            "price_sellable_position_id": slot["sellable_position_id"],
-            "reported_price": target, "_updated": True,
-        }
-
-    async def _get_vendor(self, slot: dict) -> str:
-        """Определяет vendor по платформе."""
-        axis = slot.get("axis_values", {})
-        platform = axis.get("platform", "other")
-        vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
-        return vendor_map.get(platform, "Digital Distribution")
+        return {"report_id": f"{external_id}:{datetime.now(timezone.utc).isoformat()}", "external_id": external_id, "status": "published", "covered": existing_listing.get("covered_channel_slot_ids", [slot_id]), "price_sellable_position_id": slot["sellable_position_id"], "reported_price": target, "_updated": True}
 
     def _get_title(self, slot: dict) -> str:
-        """
-        Берёт название из presentation.title (там уже есть 'PS4' или 'PS4/PS5').
-        Fallback: product_variant_name.
-        """
         presentation = slot.get("presentation") or {}
         title = presentation.get("title", "").strip()
-        if title:
-            return self._normalize_title(title)
-        raw = slot.get("product_variant_name") or slot.get("product_name") or "Цифровая игра"
-        return self._normalize_title(raw)
+        if not title:
+            title = slot.get("product_variant_name") or slot.get("product_name") or "Цифровая игра"
+        return self._format_title(title)
 
-    
     async def _withdraw_listing(self, session: AsyncSession, channel_id: int, slot: dict, existing_listing: dict) -> dict:
-        """Снятие карточки с продажи"""
         external_id = existing_listing["external_id"]
-        logger.info(f"[CatalogSync] 🗑️ Withdrawing Yandex offer: {external_id}")
-        
         result = await session.execute(select(Listing).where(Listing.external_id == external_id))
         listing = result.scalar_one_or_none()
         if listing:
             listing.status = "removed"
             await session.commit()
-            
-        return {
-            "report_id": f"{external_id}:{datetime.now(timezone.utc).isoformat()}",
-            "external_id": external_id,
-            "status": "removed",
-            "covered": existing_listing.get("covered_channel_slot_ids", []),
-        }
-    
+        return {"report_id": f"{external_id}:{datetime.now(timezone.utc).isoformat()}", "external_id": external_id, "status": "removed", "covered": existing_listing.get("covered_channel_slot_ids", [])}
+
     async def process_removal_requests(self, session: AsyncSession, channel_id: int) -> dict:
-        """Обработка запросов на снятие от CNDK"""
-        logger.info(f"[CatalogSync] Processing removal requests for channel {channel_id}")
-        # ... (оставляем как было, это не мешает снайперскому режиму)
         return {"success": True, "processed": 0}
