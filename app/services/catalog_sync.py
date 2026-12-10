@@ -12,12 +12,20 @@ from app.models.catalog import SyncState, CatalogItem, Listing
 from app.services.clients.factory import get_cndk_client, get_yandex_client
 from app.config import settings
 
+from app.models.catalog import SyncState, CatalogItem, Listing, Group
+
 logger = logging.getLogger(__name__)
 
 BAD_INTENTS = {
     "filtered_out", "no_price", "variant_disabled", "variant_hidden",
     "product_disabled", "not_publishable", "delisted_confirmed"
 }
+
+TEMPLATE_IMAGES = [
+    # "https://example.com/template1.jpg",  # <-- вставь URL сюда
+    # "https://example.com/template2.jpg",
+    # "https://example.com/template3.jpg",
+]
 
 class CatalogSyncService:
     """
@@ -181,81 +189,63 @@ class CatalogSyncService:
         return {"success": True, "channels": [ch["id"] for ch in channels]}
 
     async def sync_channel(self, session: AsyncSession, channel_id: int) -> dict:
+        """Синхронизация канала: публикуем всё что готово, группы создаются на лету."""
         logger.info(f"[CatalogSync] 🚀 Starting FULL sync for channel {channel_id}")
 
         result = await session.execute(select(SyncState).where(SyncState.channel_id == channel_id))
         sync_state = result.scalar_one_or_none()
         if not sync_state:
+            logger.error(f"[CatalogSync] SyncState not found for channel {channel_id}")
             return {"success": False, "error": "SyncState not found"}
 
         cursor = None
         total_scanned = 0
-        target_slots = []
-        page = 0
-        seen_cursors = set()
+        total_published = 0
+        total_skipped = 0
+        total_errors = 0
+        max_items = 400  # Ограничение для теста. Для полного залива поставь None
 
-        # ФАЗА 1: Сбор слотов
         while True:
-            page += 1
             slots_response = await self.cndk_client.get_slots(
-                channel_id=channel_id, cursor=cursor, wait=0,
-                presentation=True, publishing_or_covered=True,
+                channel_id=channel_id,
+                cursor=cursor,
+                wait=0,
+                presentation=True,
+                publishing_or_covered=True,
             )
+
             slots = slots_response.get("slots", [])
             total_scanned += len(slots)
             next_cursor = slots_response.get("next_cursor")
 
             for slot in slots:
-                if not slot.get("publish", False): continue
-                if slot.get("intent_reason") in BAD_INTENTS: continue
-                if not slot.get("target"): continue
-                target_slots.append(slot)
+                if max_items and total_published >= max_items:
+                    break
+                if not slot.get("publish", False):
+                    total_skipped += 1; continue
+                if slot.get("intent_reason") in BAD_INTENTS:
+                    total_skipped += 1; continue
+                if not slot.get("target"):
+                    total_skipped += 1; continue
 
-            if not next_cursor or next_cursor in seen_cursors or len(slots) == 0:
+                try:
+                    report = await self._process_slot(session, channel_id, slot)
+                    if report and report["status"] == "published":
+                        total_published += 1
+                except Exception as e:
+                    logger.error(f"[CatalogSync] ❌ Error processing slot {slot.get('id')}: {e}")
+                    total_errors += 1
+                    await session.rollback()
+
+            if not next_cursor or (max_items and total_published >= max_items):
                 break
-            seen_cursors.add(next_cursor)
             cursor = next_cursor
-
-        logger.info(f"[CatalogSync] 📥 Phase 1 done: found {len(target_slots)} valid slots")
-
-        # ==========================================
-        # ФАЗА 2: Группировка ровно по 30 штук
-        # ==========================================
-        GROUP_SIZE = 30
-        # Сортируем по платформе и названию, чтобы похожие игры были рядом
-        target_slots.sort(key=lambda s: (self._platform_family(s), s.get("product_name", "")))
-
-        self._slot_group_ids = {}
-        for i in range(0, len(target_slots), GROUP_SIZE):
-            chunk = target_slots[i:i+GROUP_SIZE]
-            first_slot = chunk[0]
-            fam = self._platform_family(first_slot)
-            group_name = f"grp-{fam}-{i // GROUP_SIZE}"
-            for s in chunk:
-                self._slot_group_ids[s["id"]] = group_name
-
-        logger.info(f"[CatalogSync] 🧩 Created groups of {GROUP_SIZE} items")
-
-        # ФАЗА 3: Отправка в Яндекс
-        total_published = 0
-        total_errors = 0
-        max_items = 400  # Ограничение для теста
-        limit = max_items if max_items else len(target_slots)
-
-        for slot in target_slots[:limit]:
-            try:
-                report = await self._process_slot(session, channel_id, slot)
-                if report and report["status"] == "published":
-                    total_published += 1
-            except Exception as e:
-                logger.error(f"[CatalogSync] ❌ Error processing slot {slot.get('id')}: {e}")
-                total_errors += 1
-                await session.rollback()
 
         sync_state.last_sync_at = datetime.now(timezone.utc)
         await session.commit()
 
-        return {"success": True, "published": total_published, "errors": total_errors}
+        logger.info(f"[CatalogSync] ✅ Sync completed: scanned={total_scanned}, published={total_published}, skipped={total_skipped}, errors={total_errors}")
+        return {"success": True, "scanned": total_scanned, "published": total_published, "skipped": total_skipped, "errors": total_errors}
 
     async def _process_slot(self, session: AsyncSession, channel_id: int, slot: dict) -> Optional[dict]:
         slot_id = slot["id"]
@@ -294,6 +284,13 @@ class CatalogSyncService:
 
         # === КАРТИНКИ (берем все до 30 штук, чтобы не терять инфографику) ===
         pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
+
+        # 🔥 Добавляем шаблонные картинки от боссов в конец
+        if TEMPLATE_IMAGES:
+            pictures.extend(TEMPLATE_IMAGES)
+
+        # Лимит Яндекса — 30 картинок
+        pictures = pictures[:30]
 
         product_name = slot.get("product_name") or slot.get("product_variant_name") or title
 
@@ -338,7 +335,9 @@ class CatalogSyncService:
         parameter_values.append({"parameterId": 83913097, "value": sys_req_text})
 
         # Группа вариантов (ровно по 30 штук)
-        parameter_values.append({"parameterId": 200, "value": self._gen_group_id(slot)})
+        # 15. Название группы вариантов (id: 200, TEXT)
+        group_id = slot.get("_group_id", "default")
+        parameter_values.append({"parameterId": 200, "value": f"grp-{group_id}"})
 
         return {
             "offer": {
@@ -395,8 +394,9 @@ class CatalogSyncService:
         return {"psn": "ps", "nintendo": "sw", "xbox": "xn", "steam": "pc"}.get(platform, platform)
 
     def _gen_group_id(self, slot: dict) -> str:
-        """Берет предпосчитанный ID группы из Фазы 2"""
-        return self._slot_group_ids.get(slot.get("id"), "default")
+        """Заглушка — реальный group_id берется из Listing.group_id при создании."""
+        # Этот метод больше не используется для генерации, но оставим для совместимости
+        return "default"
 
     def _gen_external_id(self, slot: dict) -> str:
         """Генерирует SKU с четким указанием консоли (ps4/ps5) и метода (p2/p3)"""
@@ -434,6 +434,7 @@ class CatalogSyncService:
 
     async def _create_listing(self, session: AsyncSession, channel_id: int, slot: dict) -> dict:
         slot_id = slot["id"]
+        slot["_group_id"] = group.id
         sellable_position_id = slot.get("sellable_position_id")
         target = slot.get("target", {})
 
@@ -444,43 +445,115 @@ class CatalogSyncService:
         description = yandex_offer_mapping["offer"]["description"]
         pictures = yandex_offer_mapping["offer"]["pictures"]
 
+        # 🔥 ГРУППИРОВКА: ищем группу с <30 товарами для этой платформы
+        platform_family = self._platform_family(slot)
+
+        result = await session.execute(
+            select(Group).where(
+                Group.platform_family == platform_family,
+                Group.slot_count < 30
+            ).order_by(Group.id).limit(1)
+        )
+        group = result.scalar_one_or_none()
+
+        if not group:
+            # Создаем новую группу
+            group = Group(platform_family=platform_family, slot_count=0)
+            session.add(group)
+            await session.flush()  # чтобы получить id
+            logger.info(f"[CatalogSync] 🆕 Created new group for {platform_family}: id={group.id}")
+
+        # Инкрементируем счетчик
+        group.slot_count += 1
+        logger.info(f"[CatalogSync] 📦 Slot {slot_id} -> group {group.id} ({platform_family}, {group.slot_count}/30)")
+
         business_id = settings.yandex_accounts[0].business_id
         try:
             await self.yandex_client.update_offer_mappings(business_id, [yandex_offer_mapping])
+            logger.info(f"[YANDEX] ✅ Offer created/updated {external_id}")
+
             price_value = float(target.get("amount", 0))
             yandex_currency = "RUR" if target.get("currency", "RUB") == "RUB" else target.get("currency", "RUB")
-            await self.yandex_client.update_prices(business_id, [{"offerId": external_id, "price": {"value": price_value, "currencyId": yandex_currency}}])
+            await self.yandex_client.update_prices(business_id, [{
+                "offerId": external_id,
+                "price": {"value": price_value, "currencyId": yandex_currency},
+            }])
+            logger.info(f"[YANDEX] ✅ Price {price_value} {yandex_currency} set for {external_id}")
 
             wh_id = await self._get_warehouse_id(business_id)
-            await self.yandex_client.update_stocks(business_id, [{"sku": external_id, "partnerWarehouseId": wh_id, "count": self.STOCK_COUNT, "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}])
+            await self.yandex_client.update_stocks(business_id, [{
+                "sku": external_id,
+                "partnerWarehouseId": wh_id,
+                "count": self.STOCK_COUNT,
+                "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            }])
+            logger.info(f"[YANDEX] ✅ Stock {self.STOCK_COUNT} set for {external_id} (warehouse {wh_id})")
         except Exception as e:
             logger.error(f"[YANDEX] ❌ Failed to process offer {external_id}: {e}")
             raise e
 
-        # Сохранение в БД
-        existing_item = (await session.execute(select(CatalogItem).where(CatalogItem.channel_id == channel_id, CatalogItem.channel_slot_id == slot_id))).scalar_one_or_none()
+        # СОХРАНЕНИЕ В БД
+        existing_item = (await session.execute(
+            select(CatalogItem).where(
+                CatalogItem.channel_id == channel_id,
+                CatalogItem.channel_slot_id == slot_id,
+            )
+        )).scalar_one_or_none()
         if existing_item:
             existing_item.sellable_position_id = sellable_position_id
             existing_item.product_name = slot.get("product_name")
+            existing_item.product_variant_name = slot.get("product_variant_name")
             existing_item.target_amount = target.get("amount")
+            existing_item.target_currency = target.get("currency")
             existing_item.presentation_title = title
             existing_item.presentation_text = description
             existing_item.presentation_gallery = pictures
             existing_item.publish = True
         else:
-            session.add(CatalogItem(channel_id=channel_id, channel_slot_id=slot_id, sellable_position_id=sellable_position_id, product_name=slot.get("product_name"), product_variant_name=slot.get("product_variant_name"), target_amount=target.get("amount"), target_currency=target.get("currency"), presentation_title=title, presentation_text=description, presentation_gallery=pictures, publish=True))
+            session.add(CatalogItem(
+                channel_id=channel_id, channel_slot_id=slot_id,
+                sellable_position_id=sellable_position_id,
+                product_name=slot.get("product_name"),
+                product_variant_name=slot.get("product_variant_name"),
+                target_amount=target.get("amount"), target_currency=target.get("currency"),
+                presentation_title=title, presentation_text=description,
+                presentation_gallery=pictures, publish=True,
+            ))
 
-        existing_listing = (await session.execute(select(Listing).where(Listing.external_id == external_id))).scalar_one_or_none()
+        existing_listing = (await session.execute(
+            select(Listing).where(Listing.external_id == external_id)
+        )).scalar_one_or_none()
         if existing_listing:
             existing_listing.covered_channel_slot_ids = [slot_id]
+            existing_listing.price_sellable_position_id = sellable_position_id
             existing_listing.status = "published"
             existing_listing.reported_price_amount = target.get("amount")
+            existing_listing.reported_price_currency = target.get("currency")
             existing_listing.presentation_title = title
+            existing_listing.presentation_text = description
+            existing_listing.presentation_images = pictures
+            existing_listing.group_id = group.id  # 🔥 привязываем к группе
+            existing_listing.consecutive_error_count = 0
         else:
-            session.add(Listing(channel_id=channel_id, external_id=external_id, covered_channel_slot_ids=[slot_id], price_sellable_position_id=sellable_position_id, status="published", reported_price_amount=target.get("amount"), reported_price_currency=target.get("currency"), presentation_title=title, presentation_text=description, presentation_images=pictures))
+            session.add(Listing(
+                channel_id=channel_id, external_id=external_id,
+                covered_channel_slot_ids=[slot_id],
+                price_sellable_position_id=sellable_position_id,
+                status="published",
+                reported_price_amount=target.get("amount"),
+                reported_price_currency=target.get("currency"),
+                presentation_title=title, presentation_text=description,
+                presentation_images=pictures,
+                group_id=group.id,  # 🔥 привязываем к группе
+            ))
         await session.commit()
 
-        return {"report_id": f"{external_id}:{datetime.now(timezone.utc).isoformat()}", "external_id": external_id, "status": "published", "covered": [slot_id], "price_sellable_position_id": sellable_position_id, "reported_price": target, "_updated": False}
+        return {
+            "report_id": f"{external_id}:{datetime.now(timezone.utc).isoformat()}",
+            "external_id": external_id, "status": "published",
+            "covered": [slot_id], "price_sellable_position_id": sellable_position_id,
+            "reported_price": target, "_updated": False,
+        }
 
     async def _update_listing(self, session: AsyncSession, channel_id: int, slot: dict, existing_listing: dict) -> dict:
         slot_id = slot["id"]

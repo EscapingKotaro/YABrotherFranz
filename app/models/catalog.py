@@ -94,6 +94,8 @@ class Listing(Base):
     presentation_title = Column(Text, nullable=True)
     presentation_text = Column(Text, nullable=True)
     presentation_images = Column(JSON, nullable=True)
+
+    group_id = Column(Integer, ForeignKey("groups.id"), nullable=True, index=True)
     
     # Ошибки
     last_error_text = Column(Text, nullable=True)
@@ -107,3 +109,21 @@ class Listing(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     def __str__(self):
         return f"Объявление {self.external_id} ({self.status})"
+
+
+
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey
+from sqlalchemy.sql import func
+from app.database import Base
+
+class Group(Base):
+    """Группа вариантов для склейки карточек на Яндекс Маркете."""
+    __tablename__ = "groups"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    platform_family = Column(String, nullable=False, index=True)  # ps, sw, xn, pc
+    slot_count = Column(Integer, default=0)  # сколько товаров уже в группе
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    def __repr__(self):
+        return f"Group(id={self.id}, platform={self.platform_family}, count={self.slot_count})"
