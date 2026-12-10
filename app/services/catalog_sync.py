@@ -346,7 +346,7 @@ class CatalogSyncService:
         parameter_values.append({"parameterId": 45130731, "value": product_name[:100]})
 
         # 3. Возрастное ограничение (id: 22393017, ENUM) — 18+
-        parameter_values.append({"parameterId": 22393017, "valueId": 40466778})  # 18+
+        parameter_values.append({"parameterId": 22393017, "valueId": 40466776})  # 16+
 
         # 4. Единиц в одной упаковке (id: 14805583, NUMERIC) — 1 шт
         parameter_values.append({"parameterId": 14805583, "value": "1"})
@@ -686,7 +686,7 @@ class CatalogSyncService:
         vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
         return vendor_map.get(platform, "Digital Distribution")
 
-    async def _get_title(self, slot: dict) -> str:
+    def _get_title(self, slot: dict) -> str:
         """
         Берёт название из presentation.title (там уже есть 'PS4' или 'PS4/PS5').
         Fallback: product_variant_name.
