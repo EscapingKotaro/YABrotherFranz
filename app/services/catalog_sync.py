@@ -447,6 +447,13 @@ class CatalogSyncService:
 
         return None
 
+    def _get_vendor_sync(self, slot: dict) -> str:
+        """Синхронная версия для _build_offer_params"""
+        axis = slot.get("axis_values", {})
+        platform = axis.get("platform", "other")
+        vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
+        return vendor_map.get(platform, "Digital Distribution")
+
     def _get_platform_display(self, platform: str, price_group: str, slot: dict) -> str:
         """Человекочитаемое название платформы для текстовых полей"""
         consoles = slot.get("product_variant_consoles", [])
@@ -518,99 +525,6 @@ class CatalogSyncService:
 
         return f"cndk-{platform_code}{method}-{game_name_clean}"
 
-    def _build_offer_payload(self, slot: dict, external_id: str) -> dict:
-        """
-        Единый метод формирования payload для Яндекса.
-        Включает все 14 доп. характеристик для рейтинга 90.
-        Используется и в _create_listing, и в _update_listing.
-        """
-        axis = slot.get("axis_values", {})
-        platform = axis.get("platform", "").lower()
-        tier = axis.get("tier", "").lower()
-        price_group = axis.get("price_group", "")
-        presentation = slot.get("presentation") or {}
-
-        # === ЗАГОЛОВОК ===
-        raw_title = (presentation.get("title") or
-                     slot.get("product_variant_name") or
-                     slot.get("product_name") or
-                     "Цифровая игра")
-        title = self._normalize_title(raw_title)
-
-        # === ОПИСАНИЕ ===
-        raw_text = (presentation.get("text") or "").strip()
-        description = raw_text if raw_text else "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
-
-        # === КАРТИНКИ ===
-        pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
-
-        # === VENDOR ===
-        vendor_map = {"psn": "PlayStation", "nintendo": "Nintendo", "xbox": "Xbox", "steam": "Steam"}
-        vendor = vendor_map.get(platform, "Digital Distribution")
-
-        # === ПЛАТФОРМА (для характеристик) ===
-        platform_display_map = {
-            "psn": "PlayStation",
-            "nintendo": "Nintendo Switch",
-            "xbox": "Xbox",
-            "steam": "PC",
-        }
-        platform_display = platform_display_map.get(platform, "Unknown")
-
-        # PS4-only
-        if price_group == "ps4_only":
-            platform_display = "PlayStation 4"
-
-        # Switch 2
-        consoles = slot.get("product_variant_consoles", [])
-        if platform == "nintendo" and "switch_2" in consoles and "switch" not in consoles:
-            platform_display = "Nintendo Switch 2"
-
-        # === ЖАНР И СЕРИЯ ===
-        product_name = slot.get("product_name") or slot.get("product_variant_name") or title
-        series = product_name.split(":")[0].split(" – ")[0].split(" - ")[0].strip()
-        genre = "Action"  # дефолт для игр
-
-        # === ЛОКАЛИЗАЦИЯ ===
-        has_ru = slot.get("has_russian_language", False)
-        localization = "Русский" if has_ru else "Английский"
-
-        # === ТИП ИЗДАНИЯ ===
-        edition_type = "Premium Edition" if tier == "premium" else "Standard Edition"
-
-        return {
-            "offer": {
-                "offerId": external_id,
-                "name": title[:256],
-                "marketCategoryId": 70299218,
-                "category": "Видеоигры",
-                "vendor": vendor,
-                "description": description[:4000],
-                "pictures": pictures[:10],
-                "downloadable": True,
-                "type": "DEFAULT",
-                "adult": False,
-                "markingDeclared": False,
-                # 🔥 14 ДОПОЛНИТЕЛЬНЫХ ХАРАКТЕРИСТИК для рейтинга 90
-                "parameters": [
-                    {"name": "Жанр", "value": genre},
-                    {"name": "Игровая серия", "value": series},
-                    {"name": "Возрастное ограничение", "value": "18+"},
-                    {"name": "Единиц в одной упаковке", "value": "1"},
-                    {"name": "Количество упаковок", "value": "1"},
-                    {"name": "Платформа", "value": platform_display},
-                    {"name": "Вид поставки", "value": "Электронный ключ"},
-                    {"name": "Локализация", "value": localization},
-                    {"name": "Тип издания", "value": edition_type},
-                    {"name": "Издание", "value": product_name},
-                    {"name": "Сервис активации", "value": "Без сервиса активации"},
-                    {"name": "Территория активации", "value": "Все страны"},
-                    {"name": "Инструкция по активации", "value": "После оплаты вы получите письмо с кодом активации и подробной инструкцией на указанный email. Следуйте инструкции для получения игры."},
-                    {"name": "Системные требования", "value": f"Требуется {platform_display}"},
-                ]
-            },
-            "mapping": {"cardStatus": "NO_CARD_NEED_CONTENT"},
-        }
 
     async def _create_listing(self, session: AsyncSession, channel_id: int, slot: dict) -> dict:
         slot_id = slot["id"]
@@ -618,9 +532,10 @@ class CatalogSyncService:
         target = slot.get("target", {})
 
         external_id = self._gen_external_id(slot)
-        yandex_offer_mapping = self._build_offer_payload(slot, external_id)
+        yandex_offer_mapping = self._build_offer_params(slot, title, self._get_vendor_sync(slot), external_id)
 
-        title = yandex_offer_mapping["offer"]["name"]
+        title = self._get_title(slot)
+        vendor = self._get_vendor_sync(slot)
         description = yandex_offer_mapping["offer"]["description"]
         pictures = yandex_offer_mapping["offer"]["pictures"]
 
@@ -721,8 +636,9 @@ class CatalogSyncService:
         # 🔥 ВАЖНО: для update берём external_id из БД (он уже был создан по новой формуле)
         external_id = existing_listing["external_id"]
 
-        yandex_offer_mapping = self._build_offer_payload(slot, external_id)
-        title = yandex_offer_mapping["offer"]["name"]
+        title = self._get_title(slot)
+        vendor = self._get_vendor_sync(slot)
+        yandex_offer_mapping = self._build_offer_params(slot, title, self._get_vendor_sync(slot), external_id)
         description = yandex_offer_mapping["offer"]["description"]
         pictures = yandex_offer_mapping["offer"]["pictures"]
 
