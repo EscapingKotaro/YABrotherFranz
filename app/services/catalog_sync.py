@@ -455,7 +455,6 @@ class CatalogSyncService:
             ).order_by(Group.id).limit(1)
         )
         group = result.scalar_one_or_none()
-        slot["_group_id"] = group.id
 
         if not group:
             # Создаем новую группу
@@ -463,6 +462,7 @@ class CatalogSyncService:
             session.add(group)
             await session.flush()  # чтобы получить id
             logger.info(f"[CatalogSync] 🆕 Created new group for {platform_family}: id={group.id}")
+        slot["_group_id"] = group.id
 
         # Инкрементируем счетчик
         group.slot_count += 1
