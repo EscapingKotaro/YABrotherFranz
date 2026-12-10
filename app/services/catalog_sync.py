@@ -440,14 +440,9 @@ class CatalogSyncService:
 
         title = self._get_title(slot)
         external_id = self._gen_external_id(slot)
-        yandex_offer_mapping = self._build_offer_params(slot, title, self._get_vendor_sync(slot), external_id)
 
-        description = yandex_offer_mapping["offer"]["description"]
-        pictures = yandex_offer_mapping["offer"]["pictures"]
-
-        # 🔥 ГРУППИРОВКА: ищем группу с <30 товарами для этой платформы
+        # 🔥 СНАЧАЛА ищем/создаем группу и записываем в slot
         platform_family = self._platform_family(slot)
-
         result = await session.execute(
             select(Group).where(
                 Group.platform_family == platform_family,
@@ -457,17 +452,21 @@ class CatalogSyncService:
         group = result.scalar_one_or_none()
 
         if not group:
-            # Создаем новую группу
             group = Group(platform_family=platform_family, slot_count=0)
             session.add(group)
-            await session.flush()  # чтобы получить id
+            await session.flush()
             logger.info(f"[CatalogSync] 🆕 Created new group for {platform_family}: id={group.id}")
-        slot["_group_id"] = group.id
 
-        # Инкрементируем счетчик
+        slot["_group_id"] = group.id  # ← ЗАПИСЫВАЕМ ДО вызова _build_offer_params!
         group.slot_count += 1
         await session.flush()
         logger.info(f"[CatalogSync] 📦 Slot {slot_id} -> group {group.id} ({platform_family}, {group.slot_count}/30)")
+
+        # 🔥 ТЕПЕРЬ вызываем _build_offer_params — он увидит правильный _group_id
+        yandex_offer_mapping = self._build_offer_params(slot, title, self._get_vendor_sync(slot), external_id)
+
+        description = yandex_offer_mapping["offer"]["description"]
+        pictures = yandex_offer_mapping["offer"]["pictures"]
 
         business_id = settings.yandex_accounts[0].business_id
         try:
@@ -494,7 +493,7 @@ class CatalogSyncService:
             logger.error(f"[YANDEX] ❌ Failed to process offer {external_id}: {e}")
             raise e
 
-        # СОХРАНЕНИЕ В БД
+        # СОХРАНЕНИЕ В БД (без изменений)
         existing_item = (await session.execute(
             select(CatalogItem).where(
                 CatalogItem.channel_id == channel_id,
@@ -534,7 +533,7 @@ class CatalogSyncService:
             existing_listing.presentation_title = title
             existing_listing.presentation_text = description
             existing_listing.presentation_images = pictures
-            existing_listing.group_id = group.id  # 🔥 привязываем к группе
+            existing_listing.group_id = group.id
             existing_listing.consecutive_error_count = 0
         else:
             session.add(Listing(
@@ -546,7 +545,7 @@ class CatalogSyncService:
                 reported_price_currency=target.get("currency"),
                 presentation_title=title, presentation_text=description,
                 presentation_images=pictures,
-                group_id=group.id,  # 🔥 привязываем к группе
+                group_id=group.id,
             ))
         await session.commit()
 
