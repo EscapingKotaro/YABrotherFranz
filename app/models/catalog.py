@@ -4,6 +4,13 @@ from sqlalchemy.sql import func
 from app.database import Base
 
 
+
+
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey
+from sqlalchemy.sql import func
+from app.database import Base
+
+
 class SyncState(Base):
     """Состояние синхронизации для каждого канала CNDK"""
     __tablename__ = "sync_state"
@@ -110,11 +117,6 @@ class Listing(Base):
     def __str__(self):
         return f"Объявление {self.external_id} ({self.status})"
 
-
-
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey
-from sqlalchemy.sql import func
-from app.database import Base
 
 class Group(Base):
     """Группа вариантов для склейки карточек на Яндекс Маркете."""

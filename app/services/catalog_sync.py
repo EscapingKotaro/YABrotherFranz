@@ -22,9 +22,10 @@ BAD_INTENTS = {
 }
 
 TEMPLATE_IMAGES = [
-    # "https://example.com/template1.jpg",  # <-- вставь URL сюда
-    # "https://example.com/template2.jpg",
-    # "https://example.com/template3.jpg",
+"https://avatars.mds.yandex.net/get-mpic/19821547/2a0000019d289bba803e580eb2f401b3fa02/orig",
+"https://avatars.mds.yandex.net/get-mpic/20168606/2a0000019d289bbe83a6c3748d11822d7faf/orig",
+"https://avatars.mds.yandex.net/get-mpic/18110848/2a0000019d289bba7e6b7b204fdf959093e6/orig",
+"https://avatars.mds.yandex.net/get-mpic/20110431/2a0000019d289e82d8892c83ee818c2a69b7/orig",
 ]
 
 class CatalogSyncService:
