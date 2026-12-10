@@ -236,7 +236,7 @@ class CatalogSyncService:
         total_skipped = 0
         total_errors = 0
 
-        max_items = 7  # или установи нужное число, например 100
+        max_items = 13  # или установи нужное число, например 100
 
 
         # 🔥 Идём по ВСЕМУ каталогу
@@ -317,84 +317,157 @@ class CatalogSyncService:
     
     def _build_offer_params(self, slot: dict, title: str, vendor: str, external_id: str) -> dict:
         """
-        Построение параметров карточки с доп. характеристиками для рейтинга 90.
+        Построение параметров карточки с реальными parameterValues для рейтинга 90+.
+        Все ID взяты из POST /v2/category/70299218/parameters.
         """
         axis = slot.get("axis_values", {})
         platform = axis.get("platform", "").lower()
-
-        # Маппинг платформ для характеристик
-        platform_map = {
-            "psn": "PlayStation",
-            "nintendo": "Nintendo Switch",
-            "xbox": "Xbox",
-            "steam": "PC",
-        }
-        platform_name = platform_map.get(platform, "Unknown")
-
-        # Определяем Switch 2
-        consoles = slot.get("product_variant_consoles", [])
-        if "switch_2" in consoles and "switch" not in consoles:
-            platform_name = "Nintendo Switch 2"
-
-        # PS4-only
-        price_group = axis.get("price_group", "")
-        if price_group == "ps4_only":
-            platform_name = "PlayStation 4"
-
-        # Жанр и серия из product_type_identifier или названия
-        product_type = slot.get("product_type_identifier", "")
-        genre = "Action"  # дефолт, можно маппить по product_type
-        series = title.split(":")[0].split(" – ")[0]  # берём первую часть названия
-
-        # Локализация
-        has_ru = slot.get("has_russian_language", False)
-        localization = "Русский" if has_ru else "Английский"
-
-        # Возрастное ограничение (можно маппить по axis или хардкодить)
-        age_rating = "18+"  # дефолт для игр
-
-        # Тип издания
         tier = axis.get("tier", "").lower()
-        edition_type = "Premium Edition" if tier == "premium" else "Standard Edition"
-
+        price_group = axis.get("price_group", "")
         presentation = slot.get("presentation") or {}
+
+        # === БАЗОВЫЕ ДАННЫЕ ===
         raw_text = (presentation.get("text") or "").strip()
         description = raw_text if raw_text else "Цифровой ключ активации. Мгновенная доставка на email после оплаты."
         pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
+
+        # === product_name для серии и издания ===
+        product_name = slot.get("product_name") or slot.get("product_variant_name") or title
+
+        # =========================================================
+        # ПАРАМЕТРЫ (parameterValues) — реальные ID из Яндекса
+        # =========================================================
+        parameter_values = []
+
+        # 1. Жанр (id: 45130450, ENUM, multivalue) — дефолт "экшн"
+        parameter_values.append({"parameterId": 45130450, "valueId": 50208421})  # экшн
+
+        # 2. Игровая серия (id: 45130731, ENUM, allowCustomValues) — название игры
+        parameter_values.append({"parameterId": 45130731, "value": product_name[:100]})
+
+        # 3. Возрастное ограничение (id: 22393017, ENUM) — 18+
+        parameter_values.append({"parameterId": 22393017, "valueId": 40466778})  # 18+
+
+        # 4. Единиц в одной упаковке (id: 14805583, NUMERIC) — 1 шт
+        parameter_values.append({"parameterId": 14805583, "value": "1"})
+
+        # 5. Количество упаковок (id: 33663230, NUMERIC) — 1
+        parameter_values.append({"parameterId": 33663230, "value": "1"})
+
+        # 6. Платформа (id: 45128695, ENUM, multivalue)
+        # Маппинг на реальные valueId из справочника Яндекса
+        platform_value_id = self._get_platform_value_id(platform, price_group, slot)
+        if platform_value_id:
+            parameter_values.append({"parameterId": 45128695, "valueId": platform_value_id})
+
+        # 7. Вид поставки (id: 37693330, ENUM) — электронный ключ
+        parameter_values.append({"parameterId": 37693330, "valueId": 39982970})  # электронный ключ
+
+        # 8. Локализация (id: 27142411, ENUM) — из has_russian_language
+        has_ru = slot.get("has_russian_language", False)
+        if has_ru:
+            parameter_values.append({"parameterId": 27142411, "valueId": 41823994})  # полностью на русском
+        else:
+            parameter_values.append({"parameterId": 27142411, "valueId": 28729028})  # английский язык
+
+        # 9. Тип издания (id: 45132091, ENUM, multivalue) — из tier
+        # always: цифровое (50219208)
+        parameter_values.append({"parameterId": 45132091, "valueId": 50219208})  # цифровое
+        if tier == "premium":
+            parameter_values.append({"parameterId": 45132091, "valueId": 50219210})  # коллекционное
+        else:
+            parameter_values.append({"parameterId": 45132091, "valueId": 50219212})  # стандартное
+
+        # 10. Издание (id: 45130810, ENUM, allowCustomValues) — название игры
+        parameter_values.append({"parameterId": 45130810, "value": product_name[:100]})
+
+        # 11. Сервис активации (id: 37972050, ENUM) — без сервиса
+        parameter_values.append({"parameterId": 37972050, "valueId": 50218425})  # без сервиса активации
+
+        # 12. Территория активации (id: 37919810, ENUM) — все страны
+        parameter_values.append({"parameterId": 37919810, "valueId": 39017223})  # все страны
+
+        # 13. Инструкция по активации (id: 16382542, TEXT)
+        activation_text = (
+            "После оплаты вам придет электронный код подтверждения на указанный email. "
+            "Свяжитесь с нами через чат с продавцом, и наш оператор поможет активировать "
+            "игру на вашей консоли. Активация возможна ежедневно с 9:00 до 23:30 МСК."
+        )
+        parameter_values.append({"parameterId": 16382542, "value": activation_text})
+
+        # 14. Системные требования (id: 83913097, TEXT) — консоль
+        platform_display = self._get_platform_display(platform, price_group, slot)
+        sys_req_text = f"Требуется {platform_display}. Наличие аккаунта в соответствующем магазине (PlayStation Store, Nintendo eShop, Xbox Store или Steam) и подключения к интернету."
+        parameter_values.append({"parameterId": 83913097, "value": sys_req_text})
 
         return {
             "offer": {
                 "offerId": external_id,
                 "name": title[:256],
-                "marketCategoryId": 70299218,
-                "category": "Видеоигры",
+                "marketCategoryId": 70299218,  # Видеоигры
                 "vendor": vendor,
-                "description": description[:4000],
+                "description": description[:6000],
                 "pictures": pictures[:10],
                 "downloadable": True,
                 "type": "DEFAULT",
                 "adult": False,
                 "markingDeclared": False,
-                # 🔥 ДОПОЛНИТЕЛЬНЫЕ ХАРАКТЕРИСТИКИ для рейтинга 90
-                "parameters": [
-                    {"id": "genre", "value": genre},
-                    {"id": "series", "value": series},
-                    {"id": "age_rating", "value": age_rating},
-                    {"id": "units_per_package", "value": "1"},
-                    {"id": "packages", "value": "1"},
-                    {"id": "platform", "value": platform_name},
-                    {"id": "delivery_type", "value": "Электронный ключ"},
-                    {"id": "localization", "value": localization},
-                    {"id": "edition_type", "value": edition_type},
-                    {"id": "edition", "value": title},
-                    {"id": "activation_service", "value": "Без сервиса активации"},
-                    {"id": "activation_territory", "value": "Все страны"},
-                    {"id": "activation_instructions", "value": "После оплаты вы получите электронный код активации на email. Перейдите по ссылке в инструкции и активируйте ключ в соответствующем сервисе (PlayStation Store, Nintendo eShop, Xbox Store или Steam)."},
-                    {"id": "system_requirements", "value": f"Требуется {platform_name}"},
-                ]
+                # 🔥 ПРАВИЛЬНОЕ ПОЛЕ: parameterValues (не parameters!)
+                "parameterValues": parameter_values,
             },
-            "mapping": {"cardStatus": "NO_CARD_NEED_CONTENT"}
+            "mapping": {"cardStatus": "NO_CARD_NEED_CONTENT"},
         }
+
+    def _get_platform_value_id(self, platform: str, price_group: str, slot: dict) -> int:
+        """Возвращает valueId для параметра Платформа (id: 45128695)"""
+        consoles = slot.get("product_variant_consoles", [])
+
+        if platform == "psn":
+            if price_group == "ps4_only":
+                return 50197069   # PlayStation 4
+            else:
+                return 50197080   # PlayStation 5
+        elif platform == "nintendo":
+            if "switch_2" in consoles and "switch" not in consoles:
+                return 72552698   # Nintendo Switch 2
+            else:
+                return 50197065   # Nintendo Switch
+        elif platform == "xbox":
+            # Проверяем консоль
+            if "xbox_one" in consoles and "xbox_series" not in consoles:
+                return 50197072   # Xbox One
+            elif "xbox_series" in consoles and "xbox_one" in consoles:
+                return 50197084   # Xbox Series X|S
+            elif "xbox_series" in consoles:
+                return 50303615   # Xbox Series X
+            else:
+                return 50197084   # Xbox Series X|S (default)
+        elif platform == "steam":
+            return 50197066       # PC
+
+        return None
+
+    def _get_platform_display(self, platform: str, price_group: str, slot: dict) -> str:
+        """Человекочитаемое название платформы для текстовых полей"""
+        consoles = slot.get("product_variant_consoles", [])
+
+        if platform == "psn":
+            if price_group == "ps4_only":
+                return "PlayStation 4"
+            return "PlayStation 4 / PlayStation 5"
+        elif platform == "nintendo":
+            if "switch_2" in consoles and "switch" not in consoles:
+                return "Nintendo Switch 2"
+            return "Nintendo Switch"
+        elif platform == "xbox":
+            if "xbox_one" in consoles and "xbox_series" not in consoles:
+                return "Xbox One"
+            elif "xbox_series" in consoles and "xbox_one" in consoles:
+                return "Xbox One / Xbox Series X|S"
+            return "Xbox Series X|S"
+        elif platform == "steam":
+            return "PC (Steam)"
+        return "Unknown"
 
     def _gen_external_id(self, slot: dict) -> str:
         """
