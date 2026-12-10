@@ -531,11 +531,10 @@ class CatalogSyncService:
         sellable_position_id = slot.get("sellable_position_id")
         target = slot.get("target", {})
 
+        title = self._get_title(slot)
+
         external_id = self._gen_external_id(slot)
         yandex_offer_mapping = self._build_offer_params(slot, title, self._get_vendor_sync(slot), external_id)
-
-        title = self._get_title(slot)
-        vendor = self._get_vendor_sync(slot)
         description = yandex_offer_mapping["offer"]["description"]
         pictures = yandex_offer_mapping["offer"]["pictures"]
 
@@ -637,7 +636,6 @@ class CatalogSyncService:
         external_id = existing_listing["external_id"]
 
         title = self._get_title(slot)
-        vendor = self._get_vendor_sync(slot)
         yandex_offer_mapping = self._build_offer_params(slot, title, self._get_vendor_sync(slot), external_id)
         description = yandex_offer_mapping["offer"]["description"]
         pictures = yandex_offer_mapping["offer"]["pictures"]
