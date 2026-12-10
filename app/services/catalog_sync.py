@@ -221,7 +221,7 @@ class CatalogSyncService:
         return {"success": True, "channels": [ch["id"] for ch in channels]}
     
     async def sync_channel(self, session: AsyncSession, channel_id: int) -> dict:
-        """Синхронизация канала: публикуем ВСЁ что готово (publish=True, нет bad_intents, есть цена)"""
+        """Синхронизация канала: публикуем ВСЁ что готово"""
         logger.info(f"[CatalogSync] 🚀 Starting FULL sync for channel {channel_id}")
 
         result = await session.execute(select(SyncState).where(SyncState.channel_id == channel_id))
@@ -232,61 +232,82 @@ class CatalogSyncService:
 
         cursor = None
         total_scanned = 0
-        total_published = 0
-        total_skipped = 0
-        total_errors = 0
 
-        max_items = 13  # или установи нужное число, например 100
-
-
-        # 🔥 Идём по ВСЕМУ каталогу
+        # ==========================================
+        # ФАЗА 1: Собираем все валидные слоты в память
+        # ==========================================
+        target_slots = []
         while True:
             slots_response = await self.cndk_client.get_slots(
                 channel_id=channel_id,
                 cursor=cursor,
                 wait=0,
                 presentation=True,
-                publishing_or_covered=True,  # CNDK сам отфильтрует publish=False
+                publishing_or_covered=True,
             )
 
             slots = slots_response.get("slots", [])
             total_scanned += len(slots)
             next_cursor = slots_response.get("next_cursor")
 
-            if total_scanned % 1000 == 0:
-                logger.info(f"[CatalogSync] 📊 Progress: scanned {total_scanned}, published {total_published}, skipped {total_skipped}")
-
             for slot in slots:
-                # Дополнительная фильтрация на всякий случай
                 if not slot.get("publish", False):
-                    total_skipped += 1
                     continue
                 if slot.get("intent_reason") in BAD_INTENTS:
-                    total_skipped += 1
                     continue
                 if not slot.get("target"):
-                    total_skipped += 1
                     continue
-
-                try:
-                    report = await self._process_slot(session, channel_id, slot)
-                    if report and report["status"] == "published":
-                        total_published += 1
-                except Exception as e:
-                    logger.error(f"[CatalogSync] ❌ Error processing slot {slot.get('id')}: {e}")
-                    total_errors += 1
-                    await session.rollback()
-
-
-                if max_items and total_published >= max_items:
-                    logger.info(f"[CatalogSync] Reached limit {max_items}, stopping")
-                    break
+                target_slots.append(slot)
 
             if not next_cursor:
                 break
             cursor = next_cursor
 
-        logger.info(f"[CatalogSync] ✅ Sync completed: scanned={total_scanned}, published={total_published}, skipped={total_skipped}, errors={total_errors}")
+        logger.info(f"[CatalogSync] 📥 Phase 1 done: scanned {total_scanned}, found {len(target_slots)} valid slots")
+
+        # ==========================================
+        # ФАЗА 2: Считаем делители для группировки
+        # ==========================================
+        from collections import defaultdict
+        spids_by_fam = defaultdict(list)
+        for s in target_slots:
+            spids_by_fam[self._platform_family(s)].append(int(s.get("sellable_position_id") or 0))
+
+        self._group_divisors = {}
+        for fam, ids in spids_by_fam.items():
+            if not ids:
+                continue
+            ids.sort()
+            span = ids[-1] - ids[0] + 1            # размах ID этой консоли
+            want_groups = max(1, round(len(ids) / 25))  # цель: ~25 штук в группе
+            self._group_divisors[fam] = max(1, span // want_groups)
+        logger.info(f"[CatalogSync] 🧩 Group divisors: {self._group_divisors}")
+
+        # ==========================================
+        # ФАЗА 3: Отправляем слоты в Яндекс
+        # ==========================================
+        total_published = 0
+        total_skipped = total_scanned - len(target_slots)
+        total_errors = 0
+
+        max_items = 400  # Ограничение для теста. Для полного залива поставь None
+
+        limit = max_items if max_items else len(target_slots)
+
+        for slot in target_slots[:limit]:
+            try:
+                report = await self._process_slot(session, channel_id, slot)
+                if report and report["status"] == "published":
+                    total_published += 1
+            except Exception as e:
+                logger.error(f"[CatalogSync] ❌ Error processing slot {slot.get('id')}: {e}")
+                total_errors += 1
+                await session.rollback()
+
+        sync_state.last_sync_at = datetime.now(timezone.utc)
+        await session.commit()
+
+        logger.info(f"[CatalogSync] ✅ Sync completed: published={total_published}, skipped={total_skipped}, errors={total_errors}")
         return {"success": True, "scanned": total_scanned, "published": total_published, "skipped": total_skipped, "errors": total_errors}
 
     async def _process_slot(self, session: AsyncSession, channel_id: int, slot: dict) -> Optional[dict]:
@@ -400,6 +421,9 @@ class CatalogSyncService:
         sys_req_text = f"Требуется {platform_display}. Наличие аккаунта в соответствующем магазине (PlayStation Store, Nintendo eShop, Xbox Store или Steam) и подключения к интернету."
         parameter_values.append({"parameterId": 83913097, "value": sys_req_text})
 
+        # 15. Название группы вариантов (id: 200, TEXT) — склейка карточек по 20-30 штук
+        parameter_values.append({"parameterId": 200, "value": self._gen_group_id(slot)})
+
         return {
             "offer": {
                 "offerId": external_id,
@@ -475,6 +499,18 @@ class CatalogSyncService:
         elif platform == "steam":
             return "PC (Steam)"
         return "Unknown"
+
+    def _platform_family(self, slot: dict) -> str:
+        """Возвращает семью консоли (ps, sw, xn, pc) для группировки."""
+        platform = (slot.get("axis_values") or {}).get("platform", "other").lower()
+        return {"psn": "ps", "nintendo": "sw", "xbox": "xn", "steam": "pc"}.get(platform, platform)
+
+    def _gen_group_id(self, slot: dict) -> str:
+        """Генерирует ID группы вариантов (параметр 200)."""
+        fam = self._platform_family(slot)
+        d = getattr(self, "_group_divisors", {}).get(fam, 1)
+        spid = int(slot.get("sellable_position_id") or 0)
+        return f"grp-{fam}-{spid // d}"
 
     def _gen_external_id(self, slot: dict) -> str:
         """
