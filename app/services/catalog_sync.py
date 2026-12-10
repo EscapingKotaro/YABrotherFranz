@@ -466,6 +466,7 @@ class CatalogSyncService:
 
         # Инкрементируем счетчик
         group.slot_count += 1
+        await session.flush()
         logger.info(f"[CatalogSync] 📦 Slot {slot_id} -> group {group.id} ({platform_family}, {group.slot_count}/30)")
 
         business_id = settings.yandex_accounts[0].business_id
@@ -560,6 +561,11 @@ class CatalogSyncService:
         slot_id = slot["id"]
         target = slot.get("target", {})
         external_id = existing_listing["external_id"]
+
+
+        existing_listing_obj = (await session.execute(select(Listing).where(Listing.external_id == external_id))).scalar_one_or_none()
+        if existing_listing_obj and existing_listing_obj.group_id:
+            slot["_group_id"] = existing_listing_obj.group_id
 
         title = self._get_title(slot)
         yandex_offer_mapping = self._build_offer_params(slot, title, self._get_vendor_sync(slot), external_id)
