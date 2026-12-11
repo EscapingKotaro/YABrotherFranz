@@ -286,9 +286,10 @@ class CatalogSyncService:
         # === КАРТИНКИ (берем все до 30 штук, чтобы не терять инфографику) ===
         pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
 
-        # 🔥 Добавляем шаблонные картинки от боссов в конец
-        if TEMPLATE_IMAGES:
-            pictures.extend(TEMPLATE_IMAGES)
+        # 🔥 Вставляем шаблонные картинки ПОСЛЕ ПЕРВОЙ (обложки)
+        # Формат: [обложка, шаблон1, шаблон2, шаблон3, шаблон4, скриншот1, скриншот2, ...]
+        if TEMPLATE_IMAGES and pictures:
+            pictures = [pictures[0]] + TEMPLATE_IMAGES + pictures[1:]
 
         # Лимит Яндекса — 30 картинок
         pictures = pictures[:30]
