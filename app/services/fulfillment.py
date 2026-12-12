@@ -217,7 +217,7 @@ class FulfillmentService:
         
        
         if cid == "148878241":  
-            portal_url = "https://activation.playtown.su/"
+            portal_url = "https://ya.playtown.su/"
         elif cid == "148926765":  
             portal_url = "https://systemseller.net/" 
         else:
