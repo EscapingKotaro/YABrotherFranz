@@ -321,7 +321,7 @@ class CatalogSyncService:
         else:
             parameter_values.append({"parameterId": 45132091, "valueId": 50219212})  # стандартное
 
-        parameter_values.append({"parameterId": 45130810, "value": product_name[:100]}) # Издание
+        parameter_values.append({"parameterId": 45130810, "value": external_id[:100]}) # Издание
         parameter_values.append({"parameterId": 37972050, "valueId": 50218425})  # без сервиса активации
         parameter_values.append({"parameterId": 37919810, "valueId": 39017223})  # все страны
 
@@ -401,7 +401,10 @@ class CatalogSyncService:
         return "default"
 
     def _gen_external_id(self, slot: dict) -> str:
-        """Генерирует SKU с четким указанием консоли (ps4/ps5) и метода (p2/p3)"""
+        """
+        Генерирует уникальный SKU: cndk-{console}-{method}-{game}-{edition}
+        Edition добавляется только если отличается от базового названия игры.
+        """
         axis = slot.get("axis_values", {})
         platform = axis.get("platform", "").lower()
         tier = axis.get("tier", "").lower()
@@ -420,19 +423,40 @@ class CatalogSyncService:
         else:
             platform_code = platform
 
-        # 2. Метод (p2/p3 для PS, prem/norm для остальных)
+        # 2. Метод
         method = ""
         if platform == "psn":
             method = "-p3" if tier == "premium" else "-p2"
         elif platform in ("nintendo", "xbox"):
             method = "-prem" if tier == "premium" else "-norm"
 
-        # 3. Название игры
-        game_name = slot.get("product_name") or slot.get("product_variant_name") or "Unknown_Game"
-        game_name_clean = re.sub(r'[^A-Za-z0-9\s]', '', game_name)
-        game_name_clean = re.sub(r'\s+', '_', game_name_clean.strip())
+        # 3. Название игры (база)
+        game_name = slot.get("product_name") or "Unknown_Game"
+        game_slug = re.sub(r'[^A-Za-z0-9\s]', '', game_name)
+        game_slug = re.sub(r'\s+', '_', game_slug.strip())
 
-        return f"cndk-{platform_code}{method}-{game_name_clean}"
+        # 4. 🔥 Издание: берём "хвост" product_variant_name после product_name
+        variant = slot.get("product_variant_name", "")
+        base = slot.get("product_name", "")
+        
+        # Если вариант начинается с базы — отрезаем базу, остаётся только издание
+        if variant and base and variant.lower().startswith(base.lower()):
+            edition = variant[len(base):].strip(" :-_|")
+        else:
+            edition = variant
+        
+        # Чистим издание от спецсимволов
+        edition_slug = ""
+        if edition:
+            edition_slug = re.sub(r'[^A-Za-z0-9\s]', '', edition)
+            edition_slug = re.sub(r'\s+', '_', edition_slug.strip())
+        
+        # Собираем SKU
+        if edition_slug and edition_slug.lower() != game_slug.lower():
+            return f"cndk-{platform_code}{method}-{game_slug}-{edition_slug}"
+        else:
+            # Стандартное издание без суффикса — короткий SKU
+            return f"cndk-{platform_code}{method}-{game_slug}"
 
     async def _create_listing(self, session: AsyncSession, channel_id: int, slot: dict) -> dict:
         slot_id = slot["id"]
