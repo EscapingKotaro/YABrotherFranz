@@ -65,6 +65,16 @@ class CatalogSyncService:
             out.append(word.replace(core, new))
         return " ".join(out)
 
+    async def _is_already_uploaded(self, session: AsyncSession, external_id: str) -> bool:
+        """Проверяет, есть ли товар уже в БД как published."""
+        res = await session.execute(
+            select(Listing.id).where(
+                Listing.external_id == external_id,
+                Listing.status == "published",
+            ).limit(1)
+        )
+        return res.scalar_one_or_none() is not None
+
     def _format_title(self, raw_title: str) -> str:
         """Форматирует название: сокращает консоли и подгоняет длину под 60-120 символов."""
         title = self._normalize_title(raw_title)
@@ -190,7 +200,12 @@ class CatalogSyncService:
         return {"success": True, "channels": [ch["id"] for ch in channels]}
 
     async def sync_channel(self, session: AsyncSession, channel_id: int) -> dict:
-        """Синхронизация канала: публикуем всё что готово, группы создаются на лету."""
+        """Синхронизация канала."""
+        # 🔥 Читаем флаг пропуска уже выгруженных
+        self._skip_uploaded = os.getenv("SKIP_UPLOADED", "").lower() in ("1", "true", "yes")
+        if self._skip_uploaded:
+            logger.info("[CatalogSync] ⏭️ SKIP_UPLOADED mode: skipping already uploaded items")
+        
         logger.info(f"[CatalogSync] 🚀 Starting FULL sync for channel {channel_id}")
 
         result = await session.execute(select(SyncState).where(SyncState.channel_id == channel_id))
@@ -249,6 +264,7 @@ class CatalogSyncService:
         return {"success": True, "scanned": total_scanned, "published": total_published, "skipped": total_skipped, "errors": total_errors}
 
     async def _process_slot(self, session: AsyncSession, channel_id: int, slot: dict) -> Optional[dict]:
+        """Обработка одного слота."""
         slot_id = slot["id"]
         withdraw = slot.get("withdraw", False)
         stale = slot.get("stale", False)
@@ -259,10 +275,19 @@ class CatalogSyncService:
         listings = slot.get("listings", [])
         existing_listing = next((l for l in listings if l.get("status") not in ["removed"]), None)
 
-        if stale and not withdraw: return None
+        if stale and not withdraw:
+            return None
         if withdraw:
             return await self._withdraw_listing(session, channel_id, slot, existing_listing) if existing_listing else None
-        if reason or presentation_reason: return None
+        if reason or presentation_reason:
+            return None
+
+        # 🔥 РЕЖИМ SKIP: если это создание — проверяем, есть ли уже в БД
+        if not existing_listing and getattr(self, "_skip_uploaded", False):
+            external_id = self._gen_external_id(slot)
+            if await self._is_already_uploaded(session, external_id):
+                logger.info(f"[CatalogSync] ⏭️ Skip {external_id} (already uploaded)")
+                return None
 
         if existing_listing:
             return await self._update_listing(session, channel_id, slot, existing_listing)
