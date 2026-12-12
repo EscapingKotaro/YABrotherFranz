@@ -204,7 +204,7 @@ class CatalogSyncService:
         total_published = 0
         total_skipped = 0
         total_errors = 0
-        max_items = 400  # Ограничение для теста. Для полного залива поставь None
+        max_items = None  # Ограничение для теста. Для полного залива поставь None
 
         while True:
             slots_response = await self.cndk_client.get_slots(
