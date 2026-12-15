@@ -137,8 +137,8 @@ class RealCodeApiClient:
             "taskNumber": task_number,
         }
         
-    #    if method:
-   #         payload["method"] = method
+        if method:
+            payload["method"] = method
         if source_system_name:
             payload["sourceSystemName"] = source_system_name
         else:
