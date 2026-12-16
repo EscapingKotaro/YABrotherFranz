@@ -264,7 +264,7 @@ class CatalogSyncService:
         return {"success": True, "scanned": total_scanned, "published": total_published, "skipped": total_skipped, "errors": total_errors}
 
     async def _process_slot(self, session: AsyncSession, channel_id: int, slot: dict) -> Optional[dict]:
-        """Обработка одного слота."""
+        """Обработка одного слота с автоматической миграцией старого SKU на новый."""
         slot_id = slot["id"]
         withdraw = slot.get("withdraw", False)
         stale = slot.get("stale", False)
@@ -272,26 +272,52 @@ class CatalogSyncService:
         presentation = slot.get("presentation") or {}
         presentation_reason = presentation.get("reason")
 
-        listings = slot.get("listings", [])
-        existing_listing = next((l for l in listings if l.get("status") not in ["removed"]), None)
-
         if stale and not withdraw:
             return None
         if withdraw:
-            return await self._withdraw_listing(session, channel_id, slot, existing_listing) if existing_listing else None
+            # Для снятия берем external_id из нашей БД
+            db_listing = (await session.execute(
+                select(Listing).where(Listing.channel_slot_id == slot_id)
+            )).scalar_one_or_none()
+            if db_listing:
+                return await self._withdraw_listing(session, channel_id, slot, {"external_id": db_listing.external_id})
+            return None
+            
         if reason or presentation_reason:
             return None
 
-        # 🔥 РЕЖИМ SKIP: если это создание — проверяем, есть ли уже в БД
-        if not existing_listing and getattr(self, "_skip_uploaded", False):
-            external_id = self._gen_external_id(slot)
-            if await self._is_already_uploaded(session, external_id):
-                logger.info(f"[CatalogSync] ⏭️ Skip {external_id} (already uploaded)")
-                return None
+        # 1. Генерируем НОВЫЙ правильный SKU
+        new_external_id = self._gen_external_id(slot)
 
-        if existing_listing:
-            return await self._update_listing(session, channel_id, slot, existing_listing)
+        # 2. Ищем товар в НАШЕЙ БД по channel_slot_id (это надежнее, чем external_id из CNDK)
+        db_listing = (await session.execute(
+            select(Listing).where(Listing.channel_slot_id == slot_id)
+        )).scalar_one_or_none()
+
+        if db_listing:
+            # Товар уже есть в нашей БД
+            if db_listing.external_id != new_external_id:
+                # SKU изменился! Нужно удалить старый из Яндекса и обновить БД
+                logger.info(f"[CatalogSync] 🔄 SKU changed for slot {slot_id}: {db_listing.external_id} -> {new_external_id}")
+                
+                # Удаляем старый из Яндекса
+                try:
+                    await self.yandex_client.delete_offer_mappings(
+                        business_id=settings.yandex_accounts[0].business_id,
+                        offer_ids=[db_listing.external_id]
+                    )
+                    logger.info(f"[YANDEX] ✅ Deleted old offer {db_listing.external_id}")
+                except Exception as e:
+                    logger.warning(f"[YANDEX] ⚠️ Failed to delete old offer {db_listing.external_id}: {e}")
+                
+                # Обновляем external_id в БД на новый
+                db_listing.external_id = new_external_id
+                await session.commit()
+            
+            # Теперь обновляем товар с НОВЫМ external_id
+            return await self._update_listing(session, channel_id, slot, db_listing)
         else:
+            # Товара нет в БД, создаем новый
             return await self._create_listing(session, channel_id, slot)
 
     def _build_offer_params(self, slot: dict, title: str, vendor: str, external_id: str) -> dict:
@@ -606,18 +632,17 @@ class CatalogSyncService:
             "reported_price": target, "_updated": False,
         }
 
-    async def _update_listing(self, session: AsyncSession, channel_id: int, slot: dict, existing_listing: dict) -> dict:
+    async def _update_listing(self, session: AsyncSession, channel_id: int, slot: dict, db_listing: Listing) -> dict:
+        """Реальный апдейт в Яндексе: карточка + цена + остатки + ВСЕ 14 ХАРАКТЕРИСТИК"""
         slot_id = slot["id"]
         target = slot.get("target", {})
-        external_id = existing_listing["external_id"]
-
-
-        existing_listing_obj = (await session.execute(select(Listing).where(Listing.external_id == external_id))).scalar_one_or_none()
-        if existing_listing_obj and existing_listing_obj.group_id:
-            slot["_group_id"] = existing_listing_obj.group_id
+        
+        # Используем НОВЫЙ external_id, который уже записан в db_listing
+        external_id = db_listing.external_id
 
         title = self._get_title(slot)
-        yandex_offer_mapping = self._build_offer_params(slot, title, self._get_vendor_sync(slot), external_id)
+        vendor = self._get_vendor_sync(slot)
+        yandex_offer_mapping = self._build_offer_params(slot, title, vendor, external_id)
         description = yandex_offer_mapping["offer"]["description"]
         pictures = yandex_offer_mapping["offer"]["pictures"]
 
@@ -626,23 +651,39 @@ class CatalogSyncService:
             await self.yandex_client.update_offer_mappings(business_id, [yandex_offer_mapping])
             price_value = float(target.get("amount", 0))
             yandex_currency = "RUR" if target.get("currency", "RUB") == "RUB" else target.get("currency", "RUB")
-            await self.yandex_client.update_prices(business_id, [{"offerId": external_id, "price": {"value": price_value, "currencyId": yandex_currency}}])
+            await self.yandex_client.update_prices(business_id, [{
+                "offerId": external_id,
+                "price": {"value": price_value, "currencyId": yandex_currency},
+            }])
             wh_id = await self._get_warehouse_id(business_id)
-            await self.yandex_client.update_stocks(business_id, [{"sku": external_id, "partnerWarehouseId": wh_id, "count": self.STOCK_COUNT, "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}])
+            await self.yandex_client.update_stocks(business_id, [{
+                "sku": external_id, "partnerWarehouseId": wh_id,
+                "count": self.STOCK_COUNT,
+                "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            }])
+            logger.info(f"[YANDEX] ✅ Updated offer+price+stock+params {external_id}")
         except Exception as e:
             logger.error(f"[YANDEX] ❌ Failed to update offer {external_id}: {e}")
             raise e
 
-        existing_listing_obj = (await session.execute(select(Listing).where(Listing.external_id == external_id))).scalar_one_or_none()
-        if existing_listing_obj:
-            existing_listing_obj.reported_price_amount = target.get("amount")
-            existing_listing_obj.presentation_title = title
-            existing_listing_obj.presentation_text = description
-            existing_listing_obj.presentation_images = pictures
-            await session.commit()
+        # Обновляем поля в БД
+        db_listing.price_sellable_position_id = slot.get("sellable_position_id")
+        db_listing.reported_price_amount = target.get("amount")
+        db_listing.reported_price_currency = target.get("currency")
+        db_listing.presentation_title = title
+        db_listing.presentation_text = description
+        db_listing.presentation_images = pictures
+        db_listing.consecutive_error_count = 0
+        
+        await session.commit()
 
-        return {"report_id": f"{external_id}:{datetime.now(timezone.utc).isoformat()}", "external_id": external_id, "status": "published", "covered": existing_listing.get("covered_channel_slot_ids", [slot_id]), "price_sellable_position_id": slot["sellable_position_id"], "reported_price": target, "_updated": True}
-
+        return {
+            "report_id": f"{external_id}:{datetime.now(timezone.utc).isoformat()}",
+            "external_id": external_id, "status": "published",
+            "covered": [slot_id],
+            "price_sellable_position_id": slot.get("sellable_position_id"),
+            "reported_price": target, "_updated": True,
+        }
     def _get_title(self, slot: dict) -> str:
         presentation = slot.get("presentation") or {}
         title = presentation.get("title", "").strip()
