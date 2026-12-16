@@ -202,7 +202,7 @@ class CatalogSyncService:
     async def sync_channel(self, session: AsyncSession, channel_id: int) -> dict:
         """Синхронизация канала."""
         # 🔥 Читаем флаг пропуска уже выгруженных
-        self._skip_uploaded = os.getenv("SKIP_UPLOADED", "").lower() in ("1", "true", "yes")
+        self._skip_uploaded = True
         if self._skip_uploaded:
             logger.info("[CatalogSync] ⏭️ SKIP_UPLOADED mode: skipping already uploaded items")
         
