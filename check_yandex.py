@@ -23,7 +23,10 @@ from app.services.clients.factory import get_yandex_client
 from app.config import settings
 
 OUR_PREFIX = "cndk-"
-LOCAL_API_URL = "http://127.0.0.1:8090/api/sync/cndk-slots"
+LOCAL_API_URL = os.getenv(
+    "AMAN_API_URL",
+    "http://host.docker.internal:8090/api/sync/cndk-slots"
+)
 CHANNEL_ID = 15
 
 BAD_INTENTS = {
