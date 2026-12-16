@@ -274,51 +274,56 @@ class CatalogSyncService:
 
         if stale and not withdraw:
             return None
+            
+        # CNDK присылает нам текущие привязки слота к карточкам
+        listings = slot.get("listings", [])
+        cndk_listing = next((l for l in listings if l.get("status") not in ["removed"]), None)
+
         if withdraw:
-            # Для снятия берем external_id из нашей БД
-            db_listing = (await session.execute(
-                select(Listing).where(Listing.channel_slot_id == slot_id)
-            )).scalar_one_or_none()
-            if db_listing:
-                return await self._withdraw_listing(session, channel_id, slot, {"external_id": db_listing.external_id})
+            if cndk_listing:
+                return await self._withdraw_listing(session, channel_id, slot, cndk_listing)
             return None
             
         if reason or presentation_reason:
             return None
 
-        # 1. Генерируем НОВЫЙ правильный SKU
+        # 1. Генерируем НОВЫЙ правильный SKU по новой формуле
         new_external_id = self._gen_external_id(slot)
 
-        # 2. Ищем товар в НАШЕЙ БД по channel_slot_id (это надежнее, чем external_id из CNDK)
-        db_listing = (await session.execute(
-            select(Listing).where(Listing.channel_slot_id == slot_id)
+        # 2. Проверяем, есть ли в нашей БД уже запись с этим НОВЫМ SKU
+        db_listing_new = (await session.execute(
+            select(Listing).where(Listing.external_id == new_external_id)
         )).scalar_one_or_none()
 
-        if db_listing:
-            # Товар уже есть в нашей БД
-            if db_listing.external_id != new_external_id:
-                # SKU изменился! Нужно удалить старый из Яндекса и обновить БД
-                logger.info(f"[CatalogSync] 🔄 SKU changed for slot {slot_id}: {db_listing.external_id} -> {new_external_id}")
-                
-                # Удаляем старый из Яндекса
-                try:
-                    await self.yandex_client.delete_offer_mappings(
-                        business_id=settings.yandex_accounts[0].business_id,
-                        offer_ids=[db_listing.external_id]
-                    )
-                    logger.info(f"[YANDEX] ✅ Deleted old offer {db_listing.external_id}")
-                except Exception as e:
-                    logger.warning(f"[YANDEX] ⚠️ Failed to delete old offer {db_listing.external_id}: {e}")
-                
-                # Обновляем external_id в БД на новый
-                db_listing.external_id = new_external_id
-                await session.commit()
+        if db_listing_new:
+            # Уже существует с новым SKU, просто обновляем его
+            return await self._update_listing(session, channel_id, slot, {"external_id": new_external_id})
+
+        # 3. Если нового нет, проверяем, есть ли у этого слота СТАРЫЙ SKU в CNDK
+        if cndk_listing and cndk_listing.get("external_id") and cndk_listing["external_id"] != new_external_id:
+            old_external_id = cndk_listing["external_id"]
+            logger.info(f"[CatalogSync] 🔄 SKU changed for slot {slot_id}: '{old_external_id}' -> '{new_external_id}'")
             
-            # Теперь обновляем товар с НОВЫМ external_id
-            return await self._update_listing(session, channel_id, slot, db_listing)
-        else:
-            # Товара нет в БД, создаем новый
-            return await self._create_listing(session, channel_id, slot)
+            # 🔥 Удаляем старый уродливый SKU из Яндекса
+            try:
+                await self.yandex_client.delete_offer_mappings(
+                    business_id=settings.yandex_accounts[0].business_id,
+                    offer_ids=[old_external_id]
+                )
+                logger.info(f"[YANDEX] ✅ Deleted old offer {old_external_id}")
+            except Exception as e:
+                logger.warning(f"[YANDEX] ⚠️ Failed to delete old offer {old_external_id}: {e}")
+            
+            # 🔥 Удаляем старую запись из нашей БД
+            db_listing_old = (await session.execute(
+                select(Listing).where(Listing.external_id == old_external_id)
+            )).scalar_one_or_none()
+            if db_listing_old:
+                await session.delete(db_listing_old)
+                await session.commit()
+
+        # 4. Создаем новую карточку с правильным SKU
+        return await self._create_listing(session, channel_id, slot)
 
     def _build_offer_params(self, slot: dict, title: str, vendor: str, external_id: str) -> dict:
         axis = slot.get("axis_values", {})
