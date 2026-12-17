@@ -1,4 +1,4 @@
-#services/chat_bridge.py
+# services/chat_bridge.py
 import logging
 from sqlalchemy import select
 
@@ -9,8 +9,7 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Кэшируем только базовый контекст чата (customer_name, order_id) —
-# эти данные не меняются после создания чата
+# Кэшируем только базовый контекст чата (customer_name, order_id)
 _CHAT_CACHE: dict = {}
 
 
@@ -21,7 +20,7 @@ def _account_by_business(business_id: str):
 async def _load_order_data(order_id) -> dict:
     """
     Тянем из БД товар, артикул, цену и код.
-    Вызываем КАЖДЫЙ РАЗ — код появляется после доставки, не раньше.
+    Вызываем КАЖДЫЙ РAZ — код появляется после доставки, не раньше.
     """
     if not order_id:
         return {}
@@ -33,15 +32,12 @@ async def _load_order_data(order_id) -> dict:
         order = res.scalar_one_or_none()
 
     if not order:
-        # Заказ ещё не упал в БД (race condition: CHAT_CREATED пришёл раньше webhook)
-        # Вернёмся к нему на следующем MESSAGE_SENT
         return {}
 
     names, articles = [], []
     for it in (order.items_data or []):
         if not isinstance(it, dict):
             continue
-        # Точные ключи из fulfillment.py
         name = it.get("offerName") or it.get("name")
         if name:
             names.append(str(name))
@@ -52,8 +48,8 @@ async def _load_order_data(order_id) -> dict:
     return {
         "product_name":    ", ".join(names) if names else None,
         "product_article": ", ".join(articles) if articles else None,
-        "product_price":   order.total_amount,   # общая цена заказа
-        "code":            order.code_value,     # наш код (пустой до доставки)
+        "product_price":   order.total_amount,
+        "code":            order.code_value,
     }
 
 
@@ -66,7 +62,7 @@ class ChatBridgeService:
         acc = _account_by_business(business_id) or settings.yandex_accounts[0]
         marketplace = acc.crm_marketplace_name
 
-        # 1. Контекст чата (кэшируем — он не меняется)
+        # 1. Контекст чата (кэшируем)
         ctx = _CHAT_CACHE.get(chat_id)
         if not ctx:
             info = await self.yandex.get_chat_by_id(business_id, chat_id)
@@ -77,7 +73,7 @@ class ChatBridgeService:
             ctx = {"customer_name": customer, "order_id": order_id}
             _CHAT_CACHE[chat_id] = ctx
 
-        # 2. Данные заказа (тянем КАЖДЫЙ РАЗ — код может появиться после доставки)
+        # 2. Данные заказа (тянем каждый раз)
         od = await _load_order_data(ctx.get("order_id"))
 
         # 3. Формируем payload для CRM
@@ -86,6 +82,23 @@ class ChatBridgeService:
             "chat_id": str(chat_id),
             "external_chat_id": str(chat_id),
             "customer_name": ctx["customer_name"],
+            
+            # 🔥 ВКЛЮЧАЕМ СОЗДАНИЕ СИСТЕМНОГО СООБЩЕНИЯ
+            "create_system_message": True,
+            
+            # 🔥 ЗАПОЛНЯЕМ custom_data. Если данных нет — строго пустая строка, как просили.
+            "custom_data": {
+                "task_number": str(ctx.get("order_id")) if ctx.get("order_id") else "",
+                "wb_article": od.get("product_article") or "",  # Используем артикул Яндекса
+                "username": ctx.get("customer_name") or "",
+                "telegram_id": "",  # У Яндекса этого нет
+                "auto_delivery_status": "код выдан" if od.get("code") else "ожидание кода",
+                "account": "",      # У Яндекса этого нет
+                "failure_reason": "", # У Яндекса этого нет
+                "auto_delivery_request_id": "", # У Яндекса этого нет
+                "error_id": "",     # У Яндекса этого нет
+                "summary_message": f"Интеграция с Яндекс Маркет. Заказ: {ctx.get('order_id', 'неизвестно')}" if ctx.get("order_id") else "Интеграция с Яндекс Маркет"
+            }
         }
 
         # Товар: реальное название из заказа, иначе заглушка
@@ -94,7 +107,7 @@ class ChatBridgeService:
         elif ctx.get("order_id"):
             payload["product_name"] = f"Заказ #{ctx['order_id']}"
 
-        # 🔥 Новые поля: артикул, цена, код
+        # Новые поля: артикул, цена, код (на верхнем уровне тоже полезно иметь)
         if od.get("product_article"):
             payload["product_article"] = od["product_article"]
         if od.get("product_price") is not None:
@@ -104,9 +117,6 @@ class ChatBridgeService:
 
         res = await self.crm.create_chat(payload)  # идемпотентно: create или update
         return res, marketplace
-
-    # handle_chat_created, handle_message_sent, process_outgoing_messages — БЕЗ ИЗМЕНЕНИЙ
-    # они уже вызывают _ensure_crm_chat, значит новый payload подхватится автоматически
 
     async def handle_chat_created(self, business_id: str, chat_id: int) -> dict:
         res, mp = await self._ensure_crm_chat(business_id, chat_id)
@@ -134,7 +144,6 @@ class ChatBridgeService:
             logger.info(f"[ChatBridge] 🔍 sender={sender!r} text={text!r}")
 
             if sender == "PARTNER":
-                # менеджер: add_message (CRM дедупит по тексту)
                 r = await self.crm.add_message({
                     "marketplace": mp, "external_chat_id": str(chat_id),
                     "sender": "manager", "text": text,
