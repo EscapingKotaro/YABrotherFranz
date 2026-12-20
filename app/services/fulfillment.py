@@ -11,6 +11,30 @@ from app.schemas.yandex_webhook import OrderWebhookDTO
 from app.services.clients.factory import get_code_api_client, get_yandex_client
 from app.config import settings
 
+import re
+
+_SERVICE_PHRASES = re.compile(r'(\+\s*)?игра\s+в\s+подарок|-?\s*цифровая\s+версия', re.IGNORECASE)
+_LEADING_IGRA = re.compile(r'^\s*игра\s+', re.IGNORECASE)
+_TRAILING_PLATFORM = re.compile(
+    r'[\s\-–—|/]*(PS\s*[45](?:\s*/\s*[45])?|PS4\s*/\s*PS5|PS5\s*/\s*PS4|PlayStation|'
+    r'Nintendo\s+Switch|Switch|Xbox(?:\s+Series\s+[SX]|\s+One)?)\s*$',
+    re.IGNORECASE
+)
+
+def clean_game_name(raw):
+    """'Игра Title | PS5 - цифровая версия | + Игра в подарок' -> 'Title'."""
+    if not raw:
+        return raw
+    name = str(raw).split('|', 1)[0]          # 1) отрезаем служебный хвост после первого |
+    name = _SERVICE_PHRASES.sub(' ', name)    # 2) «+ Игра в подарок», «- цифровая версия»
+    name = _LEADING_IGRA.sub('', name)        # 3) ведущее служебное «Игра»
+    prev = None
+    while prev != name:                       # 4) платформенный токен ТОЛЬКО в конце
+        prev = name
+        name = _TRAILING_PLATFORM.sub('', name)
+    name = re.sub(r'\s+', ' ', name).strip(' \t-–—|+/')
+    return name or str(raw).strip()           # защита от пустого результата
+
 logger = logging.getLogger(__name__)
 
 
@@ -86,14 +110,16 @@ class FulfillmentService:
                 game_name = offer_name
                 logger.warning(f"[Fulfillment] ⚠️ Catalog item not found for {offer_id}. Fallback to offerName: '{game_name}'")
             platform, method = self._parse_platform_and_method(offer_id, game_name)
-            
 
-            
-            logger.info(f"[Fulfillment] Processing item: game='{game_name}', platform={platform}, method={method}")
-            
+            clean_name = clean_game_name(game_name)   # <-- чистим для API
+            if clean_name != game_name:
+                logger.info(f"[Fulfillment] game_name cleaned: '{game_name}' -> '{clean_name}'")
+
+            logger.info(f"[Fulfillment] Processing item: game='{clean_name}', platform={platform}, method={method}")
+
             # 3. Проверка доступности (CanActivate)
             can_activate_resp = await self.code_client.can_activate(
-                game_name=game_name,
+                game_name=clean_name,
                 platform=platform,
                 method=method,
             )
@@ -108,7 +134,7 @@ class FulfillmentService:
             issue_resp = await self.code_client.issue_code(
                 marketplace="Yandex",
                 platform=platform,
-                game_name=game_name,
+                game_name=clean_name,
                 task_number=order_id, # Идемпотентность!
                 method=method,
                 source_system_name="YandexMarketClient",
