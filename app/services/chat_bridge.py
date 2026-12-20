@@ -82,6 +82,7 @@ class ChatBridgeService:
             "chat_id": str(chat_id),
             "external_chat_id": str(chat_id),
             "customer_name": ctx["customer_name"],
+            "folder": "Приоритет",
             
             # 🔥 ВКЛЮЧАЕМ СОЗДАНИЕ СИСТЕМНОГО СООБЩЕНИЯ
             "create_system_message": True,
