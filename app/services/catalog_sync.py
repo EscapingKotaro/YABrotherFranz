@@ -21,12 +21,7 @@ BAD_INTENTS = {
     "product_disabled", "not_publishable", "delisted_confirmed"
 }
 
-TEMPLATE_IMAGES = [
-"https://avatars.mds.yandex.net/get-mpic/19821547/2a0000019d289bba803e580eb2f401b3fa02/orig",
-"https://avatars.mds.yandex.net/get-mpic/20168606/2a0000019d289bbe83a6c3748d11822d7faf/orig",
-"https://avatars.mds.yandex.net/get-mpic/18110848/2a0000019d289bba7e6b7b204fdf959093e6/orig",
-"https://avatars.mds.yandex.net/get-mpic/20110431/2a0000019d289e82d8892c83ee818c2a69b7/orig",
-]
+
 
 class CatalogSyncService:
     """
@@ -46,6 +41,31 @@ class CatalogSyncService:
         "III","IV","V","VI","VII","VIII","IX","X","XI","XII","XIII",
     }
     _SMALL = {"of","the","and","a","an","for","to","in","on","or","at","by","de","la","du"}
+
+
+    def _get_template_images(self) -> list[str]:
+        """Возвращает список шаблонных картинок в зависимости от магазина."""
+        # Берем первый (и единственный в этом контейнере) аккаунт из настроек
+        account = settings.yandex_accounts[0]
+        store_name = account.crm_marketplace_name.lower()
+        
+        # Если это systemseller / yanso
+        if "systemseller" in store_name or "yanso" in store_name:
+            return [
+                "https://avatars.mds.yandex.net/get-mpic/15420807/2a0000019c0a4049e887935fc6aa46734bbe/orig",
+                "https://avatars.mds.yandex.net/get-mpic/16869486/2a0000019c0a4049e6533d251423e30edb5b/orig",
+                "https://avatars.mds.yandex.net/get-mpic/16405360/2a0000019c0a4049e7ef2206738e0c7ea565/orig",
+                "https://avatars.mds.yandex.net/get-mpic/17783160/2a0000019c0a4049e80c75c52aa2ff10c213/orig",
+            ]
+        else:
+            # Дефолт для playtown / yabro
+            return [
+                "https://avatars.mds.yandex.net/get-mpic/19821547/2a0000019d289bba803e580eb2f401b3fa02/orig",
+                "https://avatars.mds.yandex.net/get-mpic/20168606/2a0000019d289bbe83a6c3748d11822d7faf/orig",
+                "https://avatars.mds.yandex.net/get-mpic/18110848/2a0000019d289bba7e6b7b204fdf959093e6/orig",
+                "https://avatars.mds.yandex.net/get-mpic/20110431/2a0000019d289e82d8892c83ee818c2a69b7/orig",
+            ]
+
 
     def _normalize_title(self, raw: str) -> str:
         if not raw:
@@ -343,9 +363,10 @@ class CatalogSyncService:
         pictures = [img["url"] for img in presentation.get("gallery", []) if img.get("url")]
 
         # 🔥 Вставляем шаблонные картинки ПОСЛЕ ПЕРВОЙ (обложки)
-        # Формат: [обложка, шаблон1, шаблон2, шаблон3, шаблон4, скриншот1, скриншот2, ...]
-        if TEMPLATE_IMAGES and pictures:
-            pictures = [pictures[0]] + TEMPLATE_IMAGES + pictures[1:]
+        # Берем нужный набор картинок через новый метод
+        template_images = self._get_template_images()
+        if template_images and pictures:
+            pictures = [pictures[0]] + template_images + pictures[1:]
 
         # Лимит Яндекса — 30 картинок
         pictures = pictures[:30]
