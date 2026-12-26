@@ -50,7 +50,7 @@ class CatalogSyncService:
         store_name = account.crm_marketplace_name.lower()
         
         # Если это systemseller / yanso
-        if "systemseller" in store_name or "yanso" in store_name:
+        if "system_yandex" in store_name or "yanso" in store_name:
             return [
                 "https://avatars.mds.yandex.net/get-mpic/15420807/2a0000019c0a4049e887935fc6aa46734bbe/orig",
                 "https://avatars.mds.yandex.net/get-mpic/16869486/2a0000019c0a4049e6533d251423e30edb5b/orig",
