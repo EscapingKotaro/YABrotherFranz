@@ -1,8 +1,7 @@
-from pydantic_settings import BaseSettings
 from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List
 import json
-import os
 
 class YandexAccountConfig(BaseModel):
     campaign_id: str = Field(..., description="ID кампании в Яндекс Маркете")
@@ -12,6 +11,13 @@ class YandexAccountConfig(BaseModel):
     webhook_secret: str = Field(default="", description="Секрет для проверки подписи вебхуков")
 
 class Settings(BaseSettings):
+    # 🔥 Pydantic V2: extra="ignore" игнорирует переменные из docker-compose, которых нет в классе
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
+        case_sensitive=False
+    )
+    
     # === Базовые настройки ===
     log_level: str = "INFO"
     database_url: str = "postgresql+asyncpg://user:pass@localhost:5432/yandex_client"
@@ -38,11 +44,11 @@ class Settings(BaseSettings):
     code_api_login: str = ""
     code_api_password: str = ""
     
-    # === CRM API (🔥 НОВОЕ) ===
+    # === CRM API ===
     crm_api_url: str = "https://chats.systemseller.net"
-    crm_api_key: str = ""  # API-ключ для авторизации в CRM
-    crm_polling_interval: int = 5  # Интервал опроса CRM на наличие задач (сек)
-    crm_batch_size: int = 50  # Максимум задач за один запрос
+    crm_api_key: str = ""
+    crm_polling_interval: int = 5
+    crm_batch_size: int = 50
     
     # === Яндекс Маркет (мульти-аккаунтность) ===
     yandex_accounts_json: str = "[]"
@@ -55,9 +61,5 @@ class Settings(BaseSettings):
     @property
     def accounts_by_campaign(self) -> dict[str, YandexAccountConfig]:
         return {acc.campaign_id: acc for acc in self.yandex_accounts}
-    
-    class Config:
-        env_file = ".env"
-        case_sensitive = False
 
 settings = Settings()
