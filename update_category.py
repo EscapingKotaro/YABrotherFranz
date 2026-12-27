@@ -11,26 +11,20 @@ from app.models.catalog import Listing
 from app.services.clients.factory import get_yandex_client
 from app.config import settings
 
-# Настройка логирования
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# 🔥 ПРОВЕРЬ ЭТОТ ID! 
-# 70299218 - это обычные "Видеоигры"
-# 70300218 - это "Видеоигры в электронном формате" (цифровые)
-NEW_CATEGORY_ID = 70301474 
-BATCH_SIZE = 500  # Яндекс разрешает до 500-1000 товаров за один запрос
+# ID категории "Видеоигры в электронном формате" 
+# (Убедись, что 70301474 или 70300218 — это правильный ID для твоего кабинета)
+NEW_CATEGORY_ID = 70301474  
+BATCH_SIZE = 100  # Уменьшим до 100 для большей надежности и обхода лимитов
 
 async def main():
     client = get_yandex_client()
     business_id = settings.yandex_accounts[0].business_id
 
-    logger.info(f"🔍 Подключаемся к БД и ищем товары с префиксом 'cndk-'...")
+    logger.info("🔍 Подключаемся к БД и ищем товары с префиксом 'cndk-'...")
     
-    # 1. Получаем все наши SKU из локальной БД (только опубликованные)
     async with async_session_factory() as session:
         result = await session.execute(
             select(Listing.external_id).where(
@@ -52,7 +46,6 @@ async def main():
         logger.info("❌ Отменено пользователем.")
         return
 
-    # 2. Разбиваем на пачки и отправляем в Яндекс
     total_batches = (len(skus) + BATCH_SIZE - 1) // BATCH_SIZE
     
     for i in range(0, len(skus), BATCH_SIZE):
@@ -61,7 +54,7 @@ async def main():
         
         logger.info(f"🚀 Обработка пачки {batch_num}/{total_batches} ({len(batch)} товаров)...")
 
-        # Формируем payload только с ID и новой категорией
+        # Формируем payload ТОЛЬКО с ID и новой категорией
         offer_mappings = [
             {
                 "offer": {
@@ -73,25 +66,21 @@ async def main():
         ]
 
         try:
-            # Используем внутренний httpx клиент из нашего yandex_client
-            url = f"/v2/businesses/{business_id}/offer-mappings/update"
-            response = await client.client.post(url, json={"offerMappings": offer_mappings})
-            response.raise_for_status()
+            # 🔥 ИСПОЛЬЗУЕМ ПРАВИЛЬНЫЙ МЕТОД, который сам добавляет Api-Key и заголовки!
+            result = await client.update_offer_mappings(business_id, offer_mappings)
             
-            data = response.json()
-            if data.get("status") == "OK":
-                logger.info(f"✅ Пачка {batch_num} успешно отправлена.")
+            if result.get("status") == "OK":
+                logger.info(f"✅ Пачка {batch_num} успешно обновлена.")
             else:
-                logger.error(f"❌ Ошибка API Яндекс: {data}")
+                logger.error(f"❌ Ошибка API для пачки {batch_num}: {result}")
                 
         except Exception as e:
             logger.error(f"❌ Критическая ошибка при обновлении пачки {batch_num}: {e}")
-
-        # 🔥 Небольшая задержка, чтобы не упереться в лимиты Яндекса (RPS)
-        await asyncio.sleep(1.5)
+        
+        # Небольшая задержка, чтобы не упереться в лимиты Яндекса (RPS)
+        await asyncio.sleep(1.0)
 
     logger.info("🎉 Обновление категории для всех товаров завершено!")
-    logger.info("💡 Изменения могут отражаться в кабинете Яндекса с задержкой до 15-30 минут.")
 
 if __name__ == "__main__":
     asyncio.run(main())
