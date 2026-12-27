@@ -422,7 +422,7 @@ class CatalogSyncService:
             "offer": {
                 "offerId": external_id,
                 "name": title[:256],
-                "marketCategoryId": 70299218,
+                "marketCategoryId": 70301474,
                 "vendor": vendor,
                 "description": description[:6000],
                 "pictures": pictures[:30],  # 🔥 Отдаем до 30 картинок
