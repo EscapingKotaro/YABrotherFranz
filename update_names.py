@@ -140,7 +140,7 @@ async def update_all_names():
                     "offerId": listing.external_id,
                     "name": new_title[:256],
                     "marketCategoryId": 70299218,
-                    "category": "Видеоигры",
+                    "category": "Видеоигры", ###########!!!!!!!!!!!!!!!!!!!!!!! НЕ ИСПОЛЬЗУЙ ЭТОТ СКРИПТ
                 },
                 "mapping": {"cardStatus": "NO_CARD_NEED_CONTENT"},
             })
