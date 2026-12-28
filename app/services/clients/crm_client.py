@@ -25,8 +25,7 @@ class RealCrmClient:
             base_url=self.base_url,
             timeout=self.timeout,
             headers={
-                "X-API-Key": self.api_key,
-                "Content-Type": "application/json"
+                "X-API-Key": self.api_key
             }
         )
     
@@ -45,12 +44,11 @@ class RealCrmClient:
     async def add_message_with_media(
         self, payload: dict, *, kind: str, filename: str, content: bytes, mime: str
     ) -> dict:
-        """Одиночный эндпоинт с файлом. kind = 'image' | 'video'."""
         r = await self.client.post(
             "/api/chats/add-message/",
             data=payload,
             files={kind: (filename, content, mime)},
-            headers={"Content-Type": None},  # 🔥 иначе дефолтный application/json убьёт multipart
+            # 🔥 никаких headers с None — Content-Type проставит httpx
         )
         r.raise_for_status()
         return r.json()

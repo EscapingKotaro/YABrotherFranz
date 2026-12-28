@@ -30,7 +30,6 @@ class RealYandexClient:
             http2=True,
             headers={
                 "User-Agent": "YandexMarketClient/1.0 (Python/httpx)",
-                "Content-Type": "application/json",
             }
         )
     
@@ -45,7 +44,6 @@ class RealYandexClient:
         """Формирование заголовков с нужным api_key"""
         return {
             "Api-Key": f"{account.api_key}",
-            "Content-Type": "application/json",
             "Accept": "application/json",
         }
     
@@ -221,7 +219,7 @@ class RealYandexClient:
     # ============================================================
     # ЧАТЫ (Chat Bridge)
     # ============================================================
-    @retry_with_backoff(max_retries=3, base_delay=2)
+    # 🔥 БЕЗ @retry_with_backoff — повтор может задвоить файл в чате
     async def send_chat_file(
         self,
         business_id: str,
@@ -230,10 +228,6 @@ class RealYandexClient:
         content: bytes,
         mime: str = "application/octet-stream",
     ) -> dict:
-        """
-        POST /v2/businesses/{businessId}/chats/file/send
-        Отправка файла в чат с покупателем. Максимум 5 МБ, лимит 1000 запросов/час.
-        """
         account = next(
             (acc for acc in settings.yandex_accounts if str(acc.business_id) == str(business_id)),
             None,
@@ -242,26 +236,25 @@ class RealYandexClient:
             raise ValueError(f"Unknown business_id: {business_id}")
 
         url = f"/v2/businesses/{business_id}/chats/file/send"
-
-        # 🔥 Content-Type НЕ передаём — иначе application/json убьёт multipart.
-        # httpx сам поставит multipart/form-data с boundary.
-        headers = {
-            k: v for k, v in self._get_headers(account).items()
-            if k.lower() != "content-type"
-        }
+        headers = {k: v for k, v in self._get_headers(account).items() if k.lower() != "content-type"}
 
         request = self.client.build_request(
-            "POST",
-            url,
+            "POST", url,
             params={"chatId": int(chat_id)},
             files={"file": (filename, content, mime)},
             headers=headers,
         )
 
+        ct = request.headers.get("content-type", "")
         logger.info(
             f"[YANDEX] POST {url} | chatId={chat_id}, file={filename}, "
-            f"{len(content)} bytes, mime={mime}, ct={request.headers.get('content-type')}"
+            f"{len(content)} bytes, mime={mime}, ct={ct}"
         )
+        # 🔥 Падаем громко, а не ловим 400 от Яндекса
+        if not ct.startswith("multipart/form-data"):
+            raise RuntimeError(
+                f"Content-Type='{ct}' — не multipart. Убери дефолтный application/json из RealYandexClient.__init__"
+            )
 
         response = await self.client.send(request)
         logger.info(f"[YANDEX] 🔥 FILE SEND RESPONSE: {response.status_code} {response.text}")
@@ -270,9 +263,9 @@ class RealYandexClient:
         result = response.json() if response.text else {"status": "OK"}
         if result.get("status") == "ERROR":
             raise ValueError(f"Yandex file send error: {result}")
-
         logger.info(f"[YANDEX] ✅ File sent to chat {chat_id}: {filename}")
         return result
+        
     @retry_with_backoff(max_retries=3, base_delay=1)
     async def send_chat_message(
         self,
