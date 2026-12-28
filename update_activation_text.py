@@ -17,8 +17,41 @@ NEW_ACTIVATION_TEXT = (
     "Для отдельных позиций может быть необходима ручная обработка - осуществляем техподдержку ежедневно, с 9:00 до 23:00 МСК."
 )
 
-PARAMETER_ID = 16382542
+CATEGORY_FALLBACK = 70301474   # "Видеоигры в электронном формате"
+PARAMETER_ID = 16382542        # Инструкция по активации
 BATCH_SIZE = 100
+
+async def collect_offers(client, business_id: str) -> dict:
+    """Возвращает {offerId: marketCategoryId} по всем нашим товарам."""
+    offers = {}
+    empty_category = []
+    page_token = None
+
+    while True:
+        resp = await client.get_offer_mappings(
+            business_id=business_id, limit=200, page_token=page_token
+        )
+        result = resp.get("result", {})
+        for m in result.get("offerMappings", []):
+            offer = m.get("offer", {})
+            oid = offer.get("offerId", "")
+            if not oid.startswith("cndk-"):
+                continue
+            cat = offer.get("marketCategoryId")
+            if not cat:
+                empty_category.append(oid)
+            offers[oid] = cat or CATEGORY_FALLBACK
+
+        page_token = result.get("paging", {}).get("nextPageToken")
+        if not page_token:
+            break
+
+    if empty_category:
+        logger.warning(f"⚠️ У {len(empty_category)} товаров категория ПУСТАЯ — восстановим в {CATEGORY_FALLBACK}")
+        for oid in empty_category[:10]:
+            logger.warning(f"   • {oid}")
+
+    return offers
 
 async def main():
     client = get_yandex_client()
@@ -66,12 +99,10 @@ async def main():
             {
                 "offer": {
                     "offerId": oid,
+                    "marketCategoryId": offers[oid],   # 🔥 ОБЯЗАТЕЛЬНО вместе с parameterValues
                     "parameterValues": [
-                        {
-                            "parameterId": PARAMETER_ID,
-                            "value": NEW_ACTIVATION_TEXT
-                        }
-                    ]
+                        {"parameterId": PARAMETER_ID, "value": NEW_ACTIVATION_TEXT}
+                    ],
                 }
             }
             for oid in batch
