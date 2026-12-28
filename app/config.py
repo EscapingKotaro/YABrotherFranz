@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     # === CRM API ===
     crm_api_url: str = "https://chats.systemseller.net"
     crm_api_key: str = ""
+    crm_media_url: str = ""
     crm_polling_interval: int = 5
     crm_batch_size: int = 50
     

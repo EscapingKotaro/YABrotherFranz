@@ -41,6 +41,19 @@ class RealCrmClient:
         r = await self.client.get("/api/tasks/pending/", params={"marketplace": marketplace, "limit": limit}); r.raise_for_status(); return r.json()
     async def update_task_status(self, payload: dict) -> dict:
         r = await self.client.post("/api/tasks/update-status/", json=payload); r.raise_for_status(); return r.json()
+
+    async def add_message_with_media(
+        self, payload: dict, *, kind: str, filename: str, content: bytes, mime: str
+    ) -> dict:
+        """Одиночный эндпоинт с файлом. kind = 'image' | 'video'."""
+        r = await self.client.post(
+            "/api/chats/add-message/",
+            data=payload,
+            files={kind: (filename, content, mime)},
+            headers={"Content-Type": None},  # 🔥 иначе дефолтный application/json убьёт multipart
+        )
+        r.raise_for_status()
+        return r.json()
     
     async def close(self):
         """Закрытие HTTP-клиента"""
