@@ -220,12 +220,16 @@ class CatalogSyncService:
         return {"success": True, "channels": [ch["id"] for ch in channels]}
 
     async def sync_channel(self, session: AsyncSession, channel_id: int) -> dict:
-        """Синхронизация канала."""
-        # 🔥 Читаем флаг пропуска уже выгруженных
-        self._skip_uploaded = True
-        if self._skip_uploaded:
-            logger.info("[CatalogSync] ⏭️ SKIP_UPLOADED mode: skipping already uploaded items")
-        
+        import os
+        # 🔥 по умолчанию True — поведение как сейчас, для теста выключаем через env
+        self._skip_uploaded = os.getenv("SYNC_SKIP_UPLOADED", "1").lower() in ("1", "true", "yes")
+        _max_items_env = os.getenv("SYNC_MAX_ITEMS", "")
+        max_items = int(_max_items_env) if _max_items_env.isdigit() else None
+
+        logger.info(
+            f"[CatalogSync] 🚀 sync channel={channel_id} | "
+            f"skip_uploaded={self._skip_uploaded} | max_items={max_items}"
+        )
         logger.info(f"[CatalogSync] 🚀 Starting FULL sync for channel {channel_id}")
 
         result = await session.execute(select(SyncState).where(SyncState.channel_id == channel_id))
@@ -239,7 +243,6 @@ class CatalogSyncService:
         total_published = 0
         total_skipped = 0
         total_errors = 0
-        max_items = None  # Ограничение для теста. Для полного залива поставь None
 
         while True:
             slots_response = await self.cndk_client.get_slots(
