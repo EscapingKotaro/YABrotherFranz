@@ -15,6 +15,7 @@ from app.config import settings
 from app.workers.catalog_tasks import (
     sync_catalog_task,
     process_removal_requests_task,
+    sync_catalog_delta_task,
     restore_stocks_task  # 🔥 ДОБАВИЛИ
 )
 from app.workers.chat_tasks import poll_crm_tasks, process_chat_event   # 🔥 оба
@@ -69,7 +70,7 @@ class WorkerSettings:
     redis_settings = redis_settings
     cron_jobs = CRON_JOBS
     queue_name = QUEUE_NAME
-    job_timeout = 300
+    job_timeout = 1800 if worker_role == "catalog" else 300
     retry_jobs = worker_role != "catalog"
     max_tries = 3
     health_check_interval = 10
