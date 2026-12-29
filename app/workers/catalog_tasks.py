@@ -1,6 +1,7 @@
 # app/workers/catalog_tasks.py
 import logging
 from arq import ArqRedis
+import os  
 
 from app.database import async_session_factory
 from app.services.catalog_sync import CatalogSyncService
