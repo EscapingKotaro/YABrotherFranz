@@ -35,11 +35,12 @@ CRON_JOBS = []
 QUEUE_NAME = "arq:queue"
 
 if worker_role == "catalog":
-    WORKER_FUNCTIONS = [sync_catalog_task, process_removal_requests_task, restore_stocks_task]
+    WORKER_FUNCTIONS = [sync_catalog_task, sync_catalog_delta_task,
+                        process_removal_requests_task, restore_stocks_task]
     QUEUE_NAME = "arq:queue:catalog"
-    # 🔥 Крон для восстановления остатков: раз в 20 минут
     CRON_JOBS = [
-        cron(restore_stocks_task, minute=set(range(0, 60, 20)), run_at_startup=False)
+        cron(sync_catalog_delta_task, minute={0, 30}, run_at_startup=False),
+        cron(restore_stocks_task, minute=set(range(0, 60, 20)), run_at_startup=False),
     ]
 elif worker_role == "chat":
     WORKER_FUNCTIONS = [poll_crm_tasks, process_chat_event]
@@ -69,6 +70,6 @@ class WorkerSettings:
     cron_jobs = CRON_JOBS
     queue_name = QUEUE_NAME
     job_timeout = 300
-    retry_jobs = True
+    retry_jobs = worker_role != "catalog"
     max_tries = 3
     health_check_interval = 10

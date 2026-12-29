@@ -72,3 +72,19 @@ async def restore_stocks_task(ctx: dict):
             logger.error(f"[CatalogWorker] ❌ Error restoring stocks: {e}")
 
     logger.info("[CatalogWorker] 🔄 Stocks restoration task finished")
+
+
+async def sync_catalog_delta_task(ctx: dict):
+    """Дельта-синк каждые 30 минут. Каналы берём из env, не из get_me."""
+    from app.services.delta_sync import run_delta
+    ids = [int(x) for x in os.getenv("SYNC_CHANNEL_IDS", "").split(",") if x.strip()]
+    if not ids:
+        logger.warning("[DeltaWorker] SYNC_CHANNEL_IDS не задан — пропуск")
+        return
+    auto_hide = os.getenv("DELTA_AUTO_HIDE", "0").lower() in ("1", "true", "yes")
+    for ch in ids:
+        try:
+            res = await run_delta(ch, apply=True, apply_hide=auto_hide)
+            logger.info(f"[DeltaWorker] channel {ch}: {res}")
+        except Exception as e:
+            logger.error(f"[DeltaWorker] ❌ channel {ch}: {e}")
